@@ -5,12 +5,12 @@ Repo `thecrafthub/ezplan`, branch `claude/project-mgmt-markdown-parser-6ikcpy` (
 
 After competitor reviews (Asana, Monday, ClickUp, Notion, Smartsheet, Trello, MS Project/Planner, TeamGantt, Todoist, Linear, Wrike), the product includes: a complete AI-free planner (3b), AI Plan Check + status reports, an AI-neutral "write/update your plan with your own AI" round trip (2, 2b), real-time team collaboration, a PM-grade desktop workspace (1b), portfolio of all projects, two complete plans (Personal and Business, no feature tiers), an IT admin console built to win IT (5c), self-serve business onboarding with automatic sales routing (5d), bring-your-own-AI (4b), platform-wide moderation and injection defense (4c), and a maintenance/operations system (11).
 
-**Status (Nov 13)**
+**Status (Nov 29)**
 | | |
 |---|---|
-| Done (Phase 0, first pass) | Competitor research doc, unit-economics spreadsheet (+ Enterprise sheet), 10 clickable mockup screens (published design canvas), README. 4 commits, **local only**. |
-| Blocked | **GitHub push fails (403):** the Claude GitHub App isn't installed on the repo. Needed before 1a (CI, automated updates, backups of the code). |
-| Next | Phase 0 rework (mockups + finance model + research doc catch up with decisions made since), owner approval, then 1a. |
+| Done | Phase 0 (research, finance model, Gate A and B mockups), Phase 1a (solo core), Phase 1b (teams, companies, desktop workspace, admin console, offline, Operations page), security pass S1. Phase 1c: N1 share links and presentation, N2 reminders and digests, N3 calendars, N4 budgets and time, N5 Board, constraints, named baselines, "Try a change"; plan header redesign. All pushed to `claude/busy-sagan-xm0900` (not merged to `main`); not deployed live yet. |
+| Next | Overview cleanup (second half of the "messy visuals" fix), N6 imports and Slack/Teams, N7 data rights, sessions, admin 1c and help articles; 2b redaction/policy and change-list format (not yet slotted). Then Phase 2 (AI in the site) and S2 security before launch. |
+| Owner decisions pending | Branch: merge, pull request or keep. Before Phase 4: business entity, legal approach, free-plan limits, prices, launch region. Email stays off until a mail domain exists. |
 | Reviews | Two full reviews done; fixes are in place, open decisions and risks are in **section 13**. |
 
 ## How it works for a user
