@@ -1,7 +1,7 @@
 /** The Board's moves: plain status changes, approval waiting, and who may approve. */
 import { describe, expect, it } from "vitest";
 import { allTasks, parsePlan, type Plan } from "@rakuplan/shared";
-import { columnOf, moveOp } from "../src/pages/plan/board";
+import { columnOf, moveOp } from "../src/pages/plan/boardMoves";
 
 const plan = parsePlan(`---\nrakuplan: 1\ntitle: B\n---\n## P1: A\n- [ ] T1: Plain (1d) @Kim\n- [ ] T2: Signed (1d) @Kim approver: Pat\n- [x] T3: Waiting (1d) @Kim approver: Pat\n- [-] T4: Dropped (1d)`).plan as Plan;
 const t = (id: string) => allTasks(plan).find((x) => x.id === id)!;

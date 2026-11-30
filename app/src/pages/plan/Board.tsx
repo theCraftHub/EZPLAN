@@ -5,7 +5,7 @@
  */
 import { useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
 import type { Op, Plan, Task } from "@rakuplan/shared";
-import { COLUMNS, columnOf, moveOp, type Column } from "./board";
+import { COLUMNS, columnOf, moveOp, type Column } from "./boardMoves";
 import { shortDate } from "../../lib/format";
 import { useIsDesktop } from "../../lib/view";
 import { Card } from "../../ui/kit";
