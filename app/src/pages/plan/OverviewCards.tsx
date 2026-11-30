@@ -96,6 +96,7 @@ export function ComingUp({ coming, today, planId, canEdit, edit }: { coming: { i
                   <span className="flex flex-wrap items-center gap-x-1.5 text-sm text-muted">
                     {t.milestone && <span>Milestone</span>}
                     {meta && <span>{t.milestone ? `· ${meta}` : meta}</span>}
+                    {t.overdue && <span className="rounded-full bg-bad-soft px-2 text-xs font-bold text-bad">overdue</span>}
                     {t.critical && <span className="rounded-full bg-warn-soft px-2 text-xs font-bold text-warn">critical</span>}
                   </span>
                 </div>

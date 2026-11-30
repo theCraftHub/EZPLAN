@@ -2,7 +2,7 @@
  * The plan's home, the same on every screen (Nov 30): key numbers, what needs you now, what's coming
  * up, buttons to set up what's missing, then sections each person opens, hides and orders.
  */
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronRight, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { money, type Op, type PersonAvailability, type Plan, type WorkWeek } from "@rakuplan/shared";
 import { api, type UpdateState } from "../../lib/api";
@@ -23,6 +23,10 @@ import { TryChange } from "./TryChange";
 type Math = NonNullable<ReturnType<typeof usePlanMath>>;
 type Props = { inMaster?: boolean; plan: Plan; math: Math; today: string; canEdit: boolean; edit: (op: Op) => void; planId: string; version: number; statusUpdate: UpdateState; people: Record<string, PersonAvailability>; workWeek: WorkWeek; raidOpen: { risks: number; issues: number } };
 
+/** The open sections plus these, none of them hidden. */
+const reveal = (p: SectionPrefs, ids: SectionId[]): SectionPrefs => ({ ...p, hidden: p.hidden.filter((x) => !ids.includes(x)), open: [...p.open, ...ids.filter((x) => !p.open.includes(x))] });
+/** A moment in time as the reader's own calendar day (YYYY-MM-DD). */
+const localDay = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export function Overview(p: Props) {
@@ -38,25 +42,43 @@ export function Overview(p: Props) {
   const coming = useMemo(() => comingUp(plan, math, today), [plan, math, today]);
 
   // Each person's sections: order, hidden, open. Sections wait for the saved choice so nothing jumps.
+  // Nothing is written until that choice has loaded; if it can't load, changes stay on this page only,
+  // so a bad connection never replaces what the person saved.
   const [prefs, setPrefs] = useState<SectionPrefs | null>(null);
+  const savable = useRef(false);
+  const early = useRef<SectionId[]>([]); // sections asked for (setup buttons, Needs attention) before the choice loaded
   const [customizing, setCustomizing] = useState(false);
   const [target, setTarget] = useState<SectionId | null>(null);
   useEffect(() => {
     let on = true;
-    api.getPref(SECTIONS_PREF).then((r) => on && setPrefs(normalizeSections(r.value))).catch(() => on && setPrefs(normalizeSections(null)));
+    const loaded = (value: SectionPrefs, ok: boolean) => {
+      if (!on) return;
+      savable.current = ok;
+      const asked = early.current;
+      early.current = [];
+      const next = asked.length ? reveal(value, asked) : value;
+      setPrefs(next);
+      if (asked.length && ok) void api.setPref(SECTIONS_PREF, next).catch(() => {});
+    };
+    api.getPref(SECTIONS_PREF).then((r) => loaded(normalizeSections(r.value), true)).catch(() => loaded(normalizeSections(null), false));
     return () => { on = false; };
   }, []);
+  // Scroll to (and focus) a section once it's on the page.
   useEffect(() => {
     if (!target) return;
-    document.getElementById(`section-${target}`)?.scrollIntoView({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+    const el = document.getElementById(`section-${target}`);
+    if (!el) return;
+    el.scrollIntoView({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+    el.querySelector<HTMLButtonElement>("h2 button")?.focus({ preventScroll: true });
     setTarget(null);
   }, [target, prefs]);
   const shown = prefs ?? normalizeSections(null);
-  const save = (next: SectionPrefs) => { setPrefs(next); void api.setPref(SECTIONS_PREF, next).catch(() => {}); };
+  const save = (next: SectionPrefs) => { setPrefs(next); if (savable.current) void api.setPref(SECTIONS_PREF, next).catch(() => {}); };
   const toggle = (id: SectionId) => save({ ...shown, open: shown.open.includes(id) ? shown.open.filter((x) => x !== id) : [...shown.open, id] });
-  /** Opens a section (showing it if hidden) and scrolls to it: for setup buttons and Needs attention lines. */
+  /** Opens a section (showing it if hidden), then scrolls to it and focuses its header: for setup buttons and Needs attention lines. */
   const goTo = (id: SectionId) => {
-    save({ ...shown, hidden: shown.hidden.filter((x) => x !== id), open: shown.open.includes(id) ? shown.open : [...shown.open, id] });
+    if (prefs) save(reveal(prefs, [id]));
+    else if (!early.current.includes(id)) early.current.push(id);
     setTarget(id);
   };
   const move = (id: SectionId, by: number) => {
@@ -74,8 +96,8 @@ export function Overview(p: Props) {
     workload: busiest && busiest.booked > 0 ? `${busiest.name} ${busiest.booked} of ${busiest.available} h` : "No work booked",
     budget: hasBudget(budget) ? `${money(budget.actual, budget.currency)} of ${money(budget.planned, budget.currency)}` : "Not set up",
     baseline: !plan.baselineSet || v === null ? "Not set up" : v === 0 ? "On the baseline" : v > 0 ? `${plural(v, "working day")} late` : `${plural(-v, "working day")} early`,
-    update: last ? `${RAG_WORD[last.rag].split(":")[0]} · ${new Date(last.at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}` : "None yet",
-    check: `${math.check.score} / 100 · ${plural(math.check.findings.length, "tip")}`,
+    update: last ? `${RAG_WORD[last.rag].split(":")[0]} · ${shortDate(localDay(last.at))}` : "None yet",
+    check: `${math.check.score} / 100`,
     whatif: inMaster ? "Try changes from the master plan" : "See what a change would do",
     activity: activity === null ? "Loading" : activity[0]?.summary ?? "Nothing yet",
   };
@@ -117,7 +139,7 @@ export function Overview(p: Props) {
 
       <div className="mt-2 flex items-center justify-between gap-2">
         <h2 className="m-0 text-base font-bold text-ink-2">More about this plan</h2>
-        <Button variant={customizing ? "primary" : "ghost"} aria-expanded={customizing} aria-controls="overview-customize" onClick={() => setCustomizing(!customizing)}>
+        <Button variant={customizing ? "primary" : "ghost"} disabled={!prefs} aria-expanded={customizing} aria-controls="overview-customize" onClick={() => setCustomizing(!customizing)}>
           <SlidersHorizontal aria-hidden size={18} /> {customizing ? "Done" : "Customize"}
         </Button>
       </div>
@@ -148,7 +170,7 @@ export function Overview(p: Props) {
         ? <p className="m-0 text-[15px] text-ink-2">All sections are hidden. Use Customize to show them again.</p>
         : (
           <div className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2 lg:items-start">
-            {visible.map((id) => <Section key={id} id={id} label={sectionLabel(id)} summary={summary[id]} open={shown.open.includes(id)} onToggle={() => toggle(id)}>{body(id)}</Section>)}
+            {visible.map((id) => <Section key={id} id={id} label={sectionLabel(id)} summary={summary[id]} keep={id === "check"} open={shown.open.includes(id)} onToggle={() => toggle(id)}>{body(id)}</Section>)}
           </div>
         ))}
     </div>
@@ -156,16 +178,17 @@ export function Overview(p: Props) {
 }
 
 /** A collapsible section: its header names it and, while closed, sums it up in one line. */
-function Section({ id, label, summary, open, onToggle, children }: { id: SectionId; label: string; summary: string; open: boolean; onToggle: () => void; children: ReactNode }) {
+function Section({ id, label, summary, keep = false, open, onToggle, children }: { id: SectionId; label: string; summary: string; keep?: boolean; open: boolean; onToggle: () => void; children: ReactNode }) {
   const name = `section-${id}-label`;
+  const sum = !open || keep; // Plan Check keeps its score in the header while open
   return (
     <section id={`section-${id}`} aria-labelledby={name} className={`min-w-0 scroll-mt-24 rounded-2xl bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line/60 ${open ? "lg:col-span-2" : ""}`}>
       <h2 className="m-0 text-base">
-        <button type="button" aria-expanded={open} aria-controls={`section-${id}-body`} aria-labelledby={name} aria-describedby={open ? undefined : `section-${id}-summary`} onClick={onToggle} className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-4 py-2.5 text-left hover:bg-surface-2">
+        <button type="button" aria-expanded={open} aria-controls={`section-${id}-body`} aria-labelledby={name} aria-describedby={sum ? `section-${id}-summary` : undefined} onClick={onToggle} className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-4 py-2.5 text-left hover:bg-surface-2">
           <ChevronRight aria-hidden size={18} className={`shrink-0 text-muted motion-safe:transition-transform ${open ? "rotate-90" : ""}`} />
           <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-0.5">
             <span id={name} className="text-lg font-bold">{label}</span>
-            {!open && <span id={`section-${id}-summary`} className="min-w-0 max-w-full truncate text-sm font-normal text-ink-2">{summary}</span>}
+            {sum && <span id={`section-${id}-summary`} className="min-w-0 max-w-full truncate text-sm font-normal text-ink-2">{summary}</span>}
           </span>
         </button>
       </h2>

@@ -35,7 +35,8 @@ team: Jordan, Priya
 
 /** Opens a plan view from the header's view picker ("Plan view: …" button, then the menu item). */
 export async function openView(page: Page, label: string) {
-  await page.getByRole("button", { name: /^Plan view: / }).filter({ visible: true }).first().click();
+  // A CSS locator, not a page-wide role query: on a 2,000-task checklist the role query alone takes over a second.
+  await page.locator('button[aria-label^="Plan view:"]:visible').first().click();
   await page.getByRole("menu").getByRole("menuitem", { name: label, exact: true }).click();
 }
 

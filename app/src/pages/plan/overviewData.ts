@@ -67,6 +67,7 @@ export type ComingItem = {
   end: string;
   milestone: boolean;
   critical: boolean;
+  overdue: boolean;
   status: TaskStatus;
 };
 
@@ -79,7 +80,7 @@ export function comingUp(plan: Plan, math: Math, today: string, limit = 8): { it
   for (const t of allTasks(plan)) {
     const s = math.schedule.tasks.get(t.id);
     if (!isOpen(t) || !s || s.start > horizon || s.end < today) continue;
-    all.push({ id: t.id, title: t.title || t.id, owner: t.owner ?? null, start: s.start, end: s.end, milestone: t.milestone, critical: s.critical, status: t.status });
+    all.push({ id: t.id, title: t.title || t.id, owner: t.owner ?? null, start: s.start, end: s.end, milestone: t.milestone, critical: s.critical, overdue: s.overdue, status: t.status });
   }
   all.sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
   return { items: all.slice(0, limit), more: Math.max(all.length - limit, 0) };

@@ -43,6 +43,7 @@ test("same structure on every screen; problems first, each links to where you ac
   await expect(coming.getByText(/^and \d+ more$/)).toBeVisible();
   await expect(coming.getByRole("listitem").filter({ hasText: "Order placed" }).getByText("Milestone", { exact: true })).toBeVisible();
   await expect(coming.getByText("critical", { exact: true }).first()).toBeVisible();
+  await expect(coming.getByRole("listitem").filter({ hasText: "Pick tiles" }).getByText("overdue", { exact: true })).toBeVisible();
   await expect(coming.getByRole("button", { name: /^Get three contractor quotes: Doing\. Mark as Done/ })).toBeVisible();
   if (process.env.SHOTS) {
     await page.screenshot({ path: `e2e/.results/shots/${info.project.name}-overview-problems.png`, fullPage: true });
@@ -79,6 +80,7 @@ test("setup buttons for editors go to their section and go away once done; viewe
   await expect(setup.getByRole("link", { name: "Post an update" })).toBeVisible();
   await setup.getByRole("button", { name: "Set baseline" }).click();
   await expect(header(page, "Baseline")).toHaveAttribute("aria-expanded", "true");
+  await expect(header(page, "Baseline")).toBeFocused();
   const baseline = page.getByRole("region", { name: "Baseline", exact: true });
   await expect(baseline).toBeInViewport();
   await baseline.getByRole("button", { name: "Set baseline" }).click();
@@ -90,6 +92,7 @@ test("setup buttons for editors go to their section and go away once done; viewe
 
   await setup.getByRole("button", { name: "Add costs" }).click();
   await expect(header(page, "Budget")).toHaveAttribute("aria-expanded", "true");
+  await expect(header(page, "Budget")).toBeFocused();
   await expect(page.getByRole("region", { name: "Budget", exact: true })).toBeInViewport();
 
   // A viewer: the same lists, nothing to press.
@@ -121,7 +124,10 @@ test("sections: closed by default, open and hidden and order remembered, a broke
   await expect.poll(() => sectionOrder(page)).toEqual(["milestones", "workload", "budget", "baseline", "update", "check", "whatif", "activity"]);
   for (const label of LABELS) await expect(header(page, label)).toHaveAttribute("aria-expanded", "false");
   await expect(header(page, "Milestones")).toHaveAccessibleDescription(/^Next: Order placed, Jan \d+$/);
-  await expect(header(page, "Plan Check")).toHaveAccessibleDescription(/^\d+ \/ 100 · \d+ tips?$/);
+  await expect(header(page, "Plan Check")).toHaveAccessibleDescription(/^\d+ \/ 100$/);
+  await openSection(page, "Plan Check");
+  await expect(header(page, "Plan Check")).toHaveAccessibleDescription(/^\d+ \/ 100$/); // the score stays in the header while open
+  await header(page, "Plan Check").click();
 
   await openSection(page, "Budget");
   await expect(page.getByRole("region", { name: "Budget", exact: true }).getByText(/No costs yet/)).toBeVisible();
@@ -157,4 +163,47 @@ test("a finished plan: all clear, nothing coming up, no errors", async ({ page }
   await expect(header(page, "Milestones")).toHaveAccessibleDescription("None");
   for (const label of LABELS) await expect(header(page, label)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("if the saved sections can't load, changes stay on the page and nothing overwrites them", async ({ page }, info) => {
+  await signIn(page);
+  await page.request.put(PREF, { data: { value: { order: ["activity"], hidden: ["workload"], open: [] } } });
+  const writes: string[] = [];
+  await page.route("**/api/me/prefs/overview.sections", (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Down" }) });
+    writes.push(route.request().method());
+    return route.continue();
+  });
+  const id = await addPlan(page, KITCHEN.replace("title: Kitchen Remodel", `title: Pref Down Kitchen ${info.project.name}`));
+  await page.goto(`/p/${id}`);
+  await live(page);
+  await openSection(page, "Milestones");
+  await page.getByRole("group", { name: "Get more from this plan" }).getByRole("button", { name: "Add costs" }).click();
+  await expect(header(page, "Budget")).toHaveAttribute("aria-expanded", "true");
+  await page.waitForTimeout(300);
+  expect(writes).toEqual([]);
+  await page.unroute("**/api/me/prefs/overview.sections");
+  const saved = (await (await page.request.get(PREF)).json()) as { value: unknown };
+  expect(saved.value).toEqual({ order: ["activity"], hidden: ["workload"], open: [] });
+  await page.request.put(PREF, { data: { value: null } });
+});
+
+test("Set baseline pressed before the saved sections arrive still opens, scrolls to and focuses Baseline, and keeps the saved order", async ({ page }, info) => {
+  await signIn(page);
+  await page.request.put(PREF, { data: { value: { order: ["activity"], hidden: [], open: [] } } });
+  await page.route("**/api/me/prefs/overview.sections", async (route) => {
+    if (route.request().method() === "GET") await new Promise((r) => setTimeout(r, 1500));
+    await route.continue();
+  });
+  const id = await addPlan(page, KITCHEN.replace("title: Kitchen Remodel", `title: Early Kitchen ${info.project.name}`));
+  await page.goto(`/p/${id}`);
+  await page.getByRole("group", { name: "Get more from this plan" }).getByRole("button", { name: "Set baseline" }).click();
+  await expect(header(page, "Baseline")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("region", { name: "Baseline", exact: true })).toBeInViewport();
+  await expect(header(page, "Baseline")).toBeFocused();
+  expect((await sectionOrder(page))[0]).toBe("activity");
+  await expect.poll(async () => ((await (await page.request.get(PREF)).json()) as { value: { order: string[]; open: string[] } }).value).toMatchObject({ order: expect.arrayContaining(["activity"]), open: ["baseline"] });
+  expect((((await (await page.request.get(PREF)).json()) as { value: { order: string[] } }).value.order)[0]).toBe("activity");
+  await page.unroute("**/api/me/prefs/overview.sections");
+  await page.request.put(PREF, { data: { value: null } });
 });

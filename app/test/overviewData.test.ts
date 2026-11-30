@@ -108,6 +108,12 @@ describe("comingUp", () => {
     // A day later, T2 (ended 2026-12-01) is behind us.
     expect(comingUp(plan, planMath(plan, ctx("2026-12-02")), "2026-12-02").items.map((i) => i.id)).toEqual(["T1"]);
   });
+  it("flags work past its due date as overdue", () => {
+    const { plan, math } = build("## P1: A\n- [ ] T1: Late (1d) due: 2027-01-01\n- [ ] T2: Fine (1d)", "2027-01-04", "start: 2027-01-04\n");
+    const r = comingUp(plan, math, "2027-01-04").items;
+    expect(r.find((i) => i.id === "T1")?.overdue).toBe(true);
+    expect(r.find((i) => i.id === "T2")?.overdue).toBe(false);
+  });
   it("flags milestones", () => {
     const { plan, math } = build("## P1: A\n- [ ] T1: Start (1d)\n- [ ] T2: Gate (milestone) depends: T1", "2026-12-01");
     expect(comingUp(plan, math, "2026-12-01").items.find((i) => i.id === "T2")?.milestone).toBe(true);
