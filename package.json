@@ -18,7 +18,8 @@
     "typecheck": "tsc -p shared && tsc -p server && tsc -p worker && tsc -p worker/tsconfig.test.json && tsc -p selfhost && tsc -p app",
     "check": "npm run typecheck && npm test",
     "e2e": "cd app && playwright test",
-    "build": "npm run build -w app && npm run build -w selfhost"
+    "build": "npm run build -w app && npm run build -w selfhost",
+    "demo": "cd app && npx vite build --logLevel warn && npx esbuild e2e/server.ts --bundle --platform=node --format=esm --target=node22 --outfile=e2e/.server.mjs --log-level=warning \"--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" && node e2e/.server.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

@@ -30,6 +30,14 @@ npm ci
 npm run build          # builds the website (app/dist) and the self-hosted server (selfhost/dist)
 ```
 
+Try it on your computer (no sign-in setup needed):
+
+```bash
+npm run demo
+```
+
+Then open http://localhost:5180, choose **Sign in with Test ID** and pick a person. It starts empty each time and forgets everything when you stop it (Ctrl+C). For testing only: never put it on the internet.
+
 Start the self-hosted server (it serves the website and the API on one port). It needs the site's address and at least one sign-in service (any OpenID Connect provider, for example Google or Microsoft):
 
 ```bash
