@@ -33,11 +33,20 @@ team: Jordan, Priya
 - [ ] M2: Kitchen ready (milestone) depends: T5
 `;
 
-/** Opens a plan view from the header's view picker ("Plan view: …" button, then the menu item). */
+/** Opens a plan view: the tab on desktop, or the view picker ("Plan view: …" button, then the menu item) on smaller screens. */
 export async function openView(page: Page, label: string) {
-  // A CSS locator, not a page-wide role query: on a 2,000-task checklist the role query alone takes over a second.
+  // CSS locators, not page-wide role queries: on a 2,000-task checklist a role query alone takes over a second.
+  const tabs = page.locator('nav[aria-label="Plan views"]:visible');
+  if (await tabs.count()) return tabs.first().getByRole("link", { name: label, exact: true }).click();
   await page.locator('button[aria-label^="Plan view:"]:visible').first().click();
   await page.getByRole("menu").getByRole("menuitem", { name: label, exact: true }).click();
+}
+
+/** The plan view shown now: the current tab on desktop, the picker's name on smaller screens. */
+export async function expectView(page: Page, label: string) {
+  const tabs = page.locator('nav[aria-label="Plan views"]:visible');
+  if (await tabs.count()) return expect(tabs.first().getByRole("link", { name: label, exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("button", { name: `Plan view: ${label}` }).first()).toBeVisible();
 }
 
 /** Uses a plan action: the visible link or button with that name if there is one, otherwise the item in "More plan actions". */

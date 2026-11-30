@@ -1,6 +1,6 @@
 /** Step N5a: the Board. Drag (desktop), arrow keys (desktop), "Move to" (phone), approvals, filters. */
 import { expect, test, type Page } from "@playwright/test";
-import { addPlan, signIn } from "./helpers";
+import { addPlan, expectView, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 const isPhone = (page: Page) => (page.viewportSize()?.width ?? 1000) < 1024;
@@ -13,7 +13,7 @@ test("board: move cards between columns, approval waits, filters", async ({ page
   const id = await addPlan(page, `---\nrakuplan: 1\ntitle: Board ${tag}\nstart: 2027-01-04\n---\n## P1: Design\n- [ ] T1: Sketch the logo (1d) @Kim\n- [ ] T2: Pick colors (1d) @Ana approver: Kim\n## P2: Build\n- [ ] T3: Build the site (2d) @Ana dept: IT\n- [ ] M1: Launch (milestone) depends: T3`);
   await page.goto(`/p/${id}/board`);
   await live(page);
-  await expect(page.getByRole("button", { name: "Plan view: Board" })).toBeVisible();
+  await expectView(page, "Board");
 
   if (isPhone(page)) {
     // One column at a time, with counts; milestones aren't cards.

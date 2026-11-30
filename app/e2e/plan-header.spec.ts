@@ -7,7 +7,53 @@ const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /
 const VIEWS = ["Overview", "Checklist", "Board", "Timeline", "Grid", "Team", "Risks", "Activity"];
 const MORE = ["Present", "Print summary", "Download plan file", "Add to calendar", "History and Trash"];
 
-test("view picker: mouse and keyboard; More menu; status", async ({ page }, info) => {
+test("desktop: the 8 views are tabs; mouse and keyboard", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "desktop layout");
+  await signIn(page);
+  const id = await addPlan(page, KITCHEN.replace("Kitchen Remodel", "Tabs Kitchen"));
+  await page.goto(`/p/${id}`);
+  await live(page);
+  const tabs = page.getByRole("navigation", { name: "Plan views" });
+  await expect(tabs.getByRole("link")).toHaveText(VIEWS);
+  await expect(tabs.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("button", { name: /^Plan view:/ }).filter({ visible: true })).toHaveCount(0);
+  await tabs.getByRole("link", { name: "Board", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/p/${id}/board$`));
+  await expect(tabs.getByRole("link", { name: "Board", exact: true })).toHaveAttribute("aria-current", "page");
+  await tabs.getByRole("link", { name: "Timeline", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`/p/${id}/timeline$`));
+});
+
+test("desktop: tabs and actions fit any width; labels and Report give way first", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "desktop layout");
+  await signIn(page);
+  const id = await addPlan(page, KITCHEN.replace("Kitchen Remodel", "Fit Kitchen"));
+  const actions = page.getByRole("group", { name: "Plan actions" });
+  for (const [w, labels, report] of [[1920, true, true], [1440, true, true], [1280, true, true], [1100, false, true], [1024, false, true]] as const) {
+    await page.setViewportSize({ width: w, height: 800 });
+    await page.goto(`/p/${id}/checklist`);
+    await live(page);
+    const fit = await page.evaluate(() => {
+      const nav = document.querySelector('nav[aria-label="Plan views"]') as HTMLElement;
+      const acts = document.querySelector('[role="group"][aria-label="Plan actions"]') as HTMLElement;
+      return { clipped: nav.scrollWidth > nav.clientWidth, gap: acts.getBoundingClientRect().left - nav.lastElementChild!.getBoundingClientRect().right, sideways: document.documentElement.scrollWidth > innerWidth };
+    });
+    expect(fit.clipped, `${w}px: tabs cut off`).toBe(false);
+    expect(fit.gap, `${w}px: tabs run into the buttons`).toBeGreaterThanOrEqual(0);
+    expect(fit.sideways, `${w}px: page scrolls sideways`).toBe(false);
+    expect(await actions.getByRole("link", { name: "Share" }).evaluate((e) => (e as HTMLElement).innerText.trim()), `${w}px: Share label`).toBe(labels ? "Share" : "");
+    await expect(actions.getByRole("link", { name: "Status report" })).toBeVisible({ visible: report });
+  }
+  // A narrow window inside a desktop layout: Report gives way to More.
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await page.evaluate(() => { (document.querySelector("[data-plan-row2]") as HTMLElement).style.width = "650px"; });
+  await expect(actions.getByRole("link", { name: "Status report" })).toBeHidden();
+  await actions.getByRole("button", { name: "More plan actions" }).click();
+  await expect(page.getByRole("menu").getByRole("menuitem", { name: "Status report", exact: true })).toBeVisible();
+});
+
+test("view picker (phones): mouse and keyboard; More menu; status", async ({ page }, info) => {
   const phone = info.project.name === "phone";
   await signIn(page);
   const id = await addPlan(page, KITCHEN.replace("Kitchen Remodel", "Header Kitchen"));
@@ -15,8 +61,9 @@ test("view picker: mouse and keyboard; More menu; status", async ({ page }, info
   await live(page);
   await expect(page.getByRole("status").filter({ hasText: /^Live/ })).toHaveText(/^Live/);
 
+  if (!phone) await page.setViewportSize({ width: 900, height: 800 }); // below desktop width the picker replaces the tabs
   // No strip of 8 tabs; one picker that lists all 8 views.
-  await expect(page.getByRole("navigation", { name: "Plan views" }).getByRole("link")).toHaveCount(0);
+  await expect(page.getByRole("navigation", { name: "Plan views" })).toBeHidden();
   const picker = page.getByRole("button", { name: "Plan view: Overview" });
   await picker.click();
   const menu = page.getByRole("menu");
@@ -51,12 +98,11 @@ test("view picker: mouse and keyboard; More menu; status", async ({ page }, info
   const actions = page.getByRole("group", { name: "Plan actions" });
   await expect(actions.getByRole("link", { name: "Update with my AI" })).toBeVisible();
   await expect(actions.getByRole("link", { name: "Share" })).toBeVisible();
-  if (phone) await expect(actions.getByRole("link", { name: "Status report" })).toBeHidden();
-  else await expect(actions.getByRole("link", { name: "Status report" })).toBeVisible();
+  await expect(actions.getByRole("link", { name: "Status report" })).toBeHidden();
   await actions.getByRole("button", { name: "More plan actions" }).click();
   const more = page.getByRole("menu");
   for (const name of MORE) await expect(more.getByRole("menuitem", { name, exact: true })).toBeVisible();
-  await expect(more.getByRole("menuitem", { name: "Status report", exact: true })).toHaveCount(phone ? 1 : 0);
+  await expect(more.getByRole("menuitem", { name: "Status report", exact: true })).toHaveCount(1);
   await expect(more.getByRole("menuitem", { name: "Download plan file" })).toHaveAttribute("href", `/api/plans/${id}/export`);
   await expect(more.getByRole("menuitem", { name: "Add to calendar" })).toHaveAttribute("href", `/api/plans/${id}/calendar.ics`);
   await more.getByRole("menuitem", { name: "History and Trash" }).click();
@@ -263,10 +309,10 @@ test("the print summary keeps the header, hidden when printing", async ({ page }
   await signIn(page);
   const id = await addPlan(page, KITCHEN.replace("Kitchen Remodel", "Print Kitchen"));
   await page.goto(`/p/${id}/print`);
-  const picker = page.getByRole("button", { name: "Plan view: Print summary" }).first();
-  await expect(picker).toBeVisible();
+  const header = page.locator("[data-plan-row2]");
+  await expect(header).toBeVisible();
   await page.emulateMedia({ media: "print" });
-  await expect(picker).toBeHidden();
+  await expect(header).toBeHidden();
 });
 
 test("screenshots of the header and slim bar", async ({ page }, info) => {
