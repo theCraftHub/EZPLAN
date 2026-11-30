@@ -8,7 +8,7 @@ import { EyeOff, ShieldAlert, Sparkles } from "lucide-react";
 import { isSuppressed, nextTaskId, type Op, type Plan, type SuggestionKind, type Task } from "@rakuplan/shared";
 import { api, type AiState } from "../../lib/api";
 import { plural } from "../../lib/format";
-import { Button, Card, Notice } from "../../ui/kit";
+import { Button, Notice } from "../../ui/kit";
 import { AskForMore } from "../AskCredits";
 import type { usePlanMath } from "./math";
 
@@ -79,8 +79,7 @@ export function PlanCheck({ planId, plan, math, canEdit, edit }: { planId: strin
   const left = ai ? ai.usage.checks.limit - ai.usage.checks.used : 0;
 
   return (
-    <Card aria-label="Plan Check" className="flex flex-col gap-3">
-      <div className="flex items-baseline justify-between"><h2 className="m-0 text-lg font-bold">Plan Check</h2><span className="text-sm font-bold text-good">{math.check.score} / 100</span></div>
+    <>
       {free.filter((it) => !gone.has(it.key)).length === 0 && <p className="m-0 text-[15px] text-ink-2">No problems found.</p>}
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {free.filter((it) => !gone.has(it.key)).slice(0, allTips ? undefined : 3).map((it) => <Suggestion key={it.key} it={it} canEdit={canEdit} onDismiss={(rem) => void dismiss(it, rem)} />)}
@@ -127,7 +126,7 @@ export function PlanCheck({ planId, plan, math, canEdit, edit }: { planId: strin
           </ul>
         </details>
       )}
-    </Card>
+    </>
   );
 }
 

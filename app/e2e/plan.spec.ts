@@ -9,17 +9,18 @@ async function openPlan(page: Page, view = "") {
   return id;
 }
 
-test("Overview shows progress, finish, next milestone and what's ready to start", async ({ page }) => {
+test("Overview shows progress, finish, next milestone and what's coming up", async ({ page }) => {
   await openPlan(page);
   await expect(page.getByRole("heading", { name: "Kitchen Remodel" })).toBeVisible();
   await expect(page.getByText("1 of 5 tasks done")).toBeVisible();
-  await expect(page.getByText("Order placed").first()).toBeVisible(); // the next milestone (on desktop it also shows in other widgets)
-  const upNext = page.getByRole("region", { name: "Up next" });
-  await expect(upNext.getByText("Get three contractor quotes")).toBeVisible();
-  await expect(upNext.getByText("Order cabinets")).toHaveCount(0); // still waiting on the quotes
-  await upNext.getByRole("button", { name: /Get three contractor quotes: Doing\. Mark as Done/ }).click();
+  await expect(page.getByText("Order placed").first()).toBeVisible(); // the next milestone (also in Coming up)
+  const coming = page.getByRole("region", { name: "Coming up" });
+  await expect(coming.getByText("Get three contractor quotes")).toBeVisible();
+  await expect(coming.getByRole("button", { name: /^Order cabinets: To do/ })).toBeVisible(); // starts once the quotes are in
+  await coming.getByRole("button", { name: /Get three contractor quotes: Doing\. Mark as Done/ }).click();
   await expect(page.getByText("2 of 5 tasks done")).toBeVisible();
-  await expect(upNext.getByText("Order cabinets")).toBeVisible();
+  await expect(coming.getByText("Get three contractor quotes")).toHaveCount(0); // done work leaves the list
+  await expect(coming.getByText("Order cabinets")).toBeVisible();
 });
 
 test("Checklist: marking done records who did it, and it is saved", async ({ page }) => {

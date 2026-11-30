@@ -1,6 +1,6 @@
 /** Step N5d: "Try a change" on a plan's Overview. Nothing changes until "Make this change". */
 import { expect, test, type Page } from "@playwright/test";
-import { addPlan, signIn } from "./helpers";
+import { addPlan, openSection, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 
@@ -11,6 +11,7 @@ test("try a change: a task takes longer, someone is away; make one of them", asy
   const id = await addPlan(page, `---\nrakuplan: 1\ntitle: Launch ${tag}\nstart: 2027-03-01\n---\n## P1: Work\n- [ ] T1: Write copy (2d) @Ana\n- [ ] T2: Build page (3d) @Jo depends: T1\n- [ ] M1: Live (milestone) depends: T2`);
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Try a change");
   const card = page.getByRole("region", { name: "Try a change" });
   await card.getByLabel("What if").selectOption({ label: "A task takes longer" });
   await card.getByLabel("Task").selectOption({ label: "Write copy" });

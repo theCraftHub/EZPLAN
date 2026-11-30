@@ -2,7 +2,7 @@
  * Budgets and time (step N4): the Overview's budget card, and the task sheet's time-and-cost part.
  * Time entries come from the server; costs are task fields edited like any other.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, Trash2 } from "lucide-react";
 import { budgetOf, money, type Op, type PersonAvailability, type Plan, type Task, type WorkWeek } from "@rakuplan/shared";
 import { api, ApiError, type TimeLog } from "../../lib/api";
@@ -24,11 +24,20 @@ export function useTime(planId: string) {
 
 const ratesOf = (people: Record<string, PersonAvailability>) => Object.fromEntries(Object.entries(people).filter(([, a]) => a.rate !== undefined).map(([n, a]) => [n, a.rate!]));
 
-export function BudgetCard({ plan, planId, people, workWeek }: { plan: Plan; planId: string; people: Record<string, PersonAvailability>; workWeek: WorkWeek }) {
+export type PlanBudget = ReturnType<typeof budgetOf>;
+
+/** The plan's budget with time logged so far (costs, rates and time entries). */
+export function usePlanBudget(plan: Plan, planId: string, people: Record<string, PersonAvailability>, workWeek: WorkWeek): PlanBudget {
   const { data } = useTime(planId);
-  const b = budgetOf(plan, { rates: ratesOf(people), time: data?.entries ?? [], workWeek });
+  return useMemo(() => budgetOf(plan, { rates: ratesOf(people), time: data?.entries ?? [], workWeek }), [plan, people, workWeek, data]);
+}
+
+/** True once the plan has anything to put in a budget: a cost, an hourly rate that prices work, or time logged. */
+export const hasBudget = (b: PlanBudget) => b.hasMoney || b.loggedHours > 0;
+
+export function BudgetCard({ b, planId }: { b: PlanBudget; planId: string }) {
   const cur = b.currency;
-  if (!b.hasMoney && !b.loggedHours) {
+  if (!hasBudget(b)) {
     return <p className="m-0 text-sm text-ink-2">No costs yet. Add a planned cost to tasks (in the task, or <code>cost: 1200</code> in the plan file), or set people's hourly rates on the Team page, and the budget shows here.</p>;
   }
   const pct = b.planned ? Math.min(100, Math.round((b.actual / b.planned) * 100)) : 0;

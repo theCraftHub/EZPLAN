@@ -1,6 +1,6 @@
 /** Screenshots of the AI credits, spending and safety screens (run with SHOTS=1). */
 import { test } from "@playwright/test";
-import { addPlan, KITCHEN, signIn } from "./helpers";
+import { addPlan, KITCHEN, openSection, signIn } from "./helpers";
 
 test.skip(!process.env.SHOTS, "screenshots only when SHOTS=1");
 const out = (name: string, project: string) => `e2e/.results/shots/${project}-${name}.png`;
@@ -33,6 +33,7 @@ test("step H2 screens", async ({ page, browser }, info) => {
 
   await kim.goto(`/p/${id}`);
   await kim.getByRole("status").filter({ hasText: /^Live/ }).waitFor();
+  await openSection(kim, "Plan Check");
   await kim.getByText(/Asked for 25 AI checks/).waitFor();
   await kim.getByRole("region", { name: "Plan Check" }).screenshot({ path: out("h2-asked", info.project.name) });
   await ctx.close();

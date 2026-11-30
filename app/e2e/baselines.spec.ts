@@ -1,6 +1,6 @@
 /** Step N5c: named baselines. Save two, switch which one the plan compares to, remove one, the limit. */
 import { expect, test, type Page } from "@playwright/test";
-import { addPlan, signIn } from "./helpers";
+import { addPlan, openSection, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 const row = (page: Page, title: string) => page.getByRole("listitem").filter({ has: page.getByRole("button", { name: new RegExp(`^${title}(?!:)`) }) });
@@ -12,6 +12,7 @@ test("named baselines: save, compare to another, remove, keep up to five", async
   const id = await addPlan(page, `---\nrakuplan: 1\ntitle: Fit-out ${tag}\nstart: 2027-03-01\n---\n## P1: Work\n- [ ] T1: Design (2d) @Kim\n- [ ] T2: Build (3d) @Kim depends: T1`);
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Baseline");
   const baseline = page.getByRole("region", { name: "Baseline" });
   await baseline.getByRole("button", { name: "Set baseline" }).click();
   await baseline.getByLabel("Name for this baseline").fill("Signed contract");
@@ -27,6 +28,7 @@ test("named baselines: save, compare to another, remove, keep up to five", async
   await expect(row(page, "Build").getByText("+2d vs baseline")).toBeVisible();
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Baseline");
   await expect(baseline.getByText("2 working days late")).toBeVisible();
   await baseline.getByRole("button", { name: "Save a new baseline" }).click();
   await baseline.getByRole("button", { name: "Save baseline" }).click(); // no name: "Baseline 2"
@@ -57,6 +59,7 @@ test("named baselines: save, compare to another, remove, keep up to five", async
   expect(((await sixth.json()) as { error: string }).error).toContain("up to 5 baselines");
   await page.reload();
   await live(page);
+  await openSection(page, "Baseline");
   await expect(baseline.getByRole("button", { name: "Save a new baseline" })).toBeDisabled();
   await expect(baseline.getByText("A plan keeps up to 5 baselines. Remove one below to save another.")).toBeVisible();
 });

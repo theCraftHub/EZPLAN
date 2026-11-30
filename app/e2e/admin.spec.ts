@@ -1,6 +1,6 @@
 /** AI credits, spending and the safety review queue, with real sign-ins on two or three devices. */
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { addPlan, KITCHEN, signIn } from "./helpers";
+import { addPlan, KITCHEN, openSection, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 
@@ -44,6 +44,7 @@ test("a member runs low and asks; Alex approves from the pool; they carry on, an
   // Sam uses the last one, then asks for more right there.
   await sam.goto(`/p/${id}`);
   await live(sam);
+  await openSection(sam, "Plan Check");
   const check = sam.getByRole("region", { name: "Plan Check" });
   await check.getByRole("button", { name: "Run AI check" }).click();
   await expect(check.getByText(/No AI checks left this month/)).toBeVisible();
@@ -114,6 +115,7 @@ test("safety review: a plan declined twice waits; only the review team sees it a
   const id = await addPlan(sam, KITCHEN.replace("title: Kitchen Remodel", "title: Hold me [refuse]"));
   await sam.goto(`/p/${id}`);
   await live(sam);
+  await openSection(sam, "Plan Check");
   await sam.getByRole("region", { name: "Plan Check" }).getByRole("button", { name: "Run AI check" }).click();
   await expect(sam.getByText(/waiting for a safety review/).first()).toBeVisible();
   await sam.goto("/admin/safety");

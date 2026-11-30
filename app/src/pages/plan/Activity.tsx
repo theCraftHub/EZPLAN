@@ -71,18 +71,3 @@ export function Activity({ version }: { version: number }) {
     </Card>
   );
 }
-
-/** The last few lines, for the Overview. */
-export function RecentActivity({ version }: { version: number }) {
-  const { planId, tick } = usePlanCtx();
-  const { items } = useActivity(planId, version + tick);
-  if (!items || items.length === 0) return null;
-  return (
-    <Card aria-label="Recent activity" className="flex flex-col gap-2">
-      <h2 className="m-0 text-lg font-bold">Recent activity</h2>
-      <ul className="m-0 flex list-none flex-col p-0 text-[15px]">
-        {items.slice(0, 5).map((i) => <li key={i.id} className="border-t border-line py-2 first:border-t-0">{i.summary} <span className="text-sm text-muted">· {time(i.at)}</span></li>)}
-      </ul>
-    </Card>
-  );
-}

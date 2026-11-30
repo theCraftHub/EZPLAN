@@ -1,10 +1,9 @@
 /** "Try a change" on one plan (step N5d): see what a change would do to the dates; make it if you like. */
 import { useMemo, useState } from "react";
-import { FlaskConical } from "lucide-react";
 import { allTasks, tryWhatIf, withWhatIf, type Op, type PersonAvailability, type Plan, type WhatIf, type WorkWeek } from "@rakuplan/shared";
 import { api, ApiError } from "../../lib/api";
 import { plural, shortDate } from "../../lib/format";
-import { Button, Card, Notice } from "../../ui/kit";
+import { Button, Notice } from "../../ui/kit";
 
 type Kind = "" | WhatIf["kind"];
 const field = "min-h-11 min-w-0 rounded-xl border border-line bg-surface px-3 text-base font-normal";
@@ -40,8 +39,7 @@ export function TryChange({ plan, planId, people, workWeek, today, canEdit, edit
   };
 
   return (
-    <Card aria-label="Try a change" className="flex flex-col gap-3">
-      <h2 className="m-0 flex items-center gap-2 text-lg font-bold"><FlaskConical aria-hidden size={18} /> Try a change</h2>
+    <>
       <p className="m-0 text-sm text-ink-2">See what would happen to the dates. Nothing changes unless you choose to make it.</p>
       <label className="flex flex-col gap-1.5 text-sm font-semibold">What if
         <select aria-label="What if" value={kind} onChange={(e) => { setKind(e.target.value as Kind); setDone(""); }} className={field}>
@@ -79,6 +77,6 @@ export function TryChange({ plan, planId, people, workWeek, today, canEdit, edit
       </div>
       {error && <Notice tone="bad">{error}</Notice>}
       {r && canEdit && <div className="flex flex-wrap gap-2"><Button variant="secondary" onClick={() => void apply()}>Make this change</Button><Button variant="ghost" onClick={() => setKind("")}>Clear</Button></div>}
-    </Card>
+    </>
   );
 }

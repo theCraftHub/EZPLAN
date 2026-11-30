@@ -1,6 +1,6 @@
 /** Step N4: costs, hourly rates and time logging; the budget on the Overview, the task sheet and the Grid. */
 import { expect, test, type Page } from "@playwright/test";
-import { addPlan, signIn } from "./helpers";
+import { addPlan, openSection, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 const row = (page: Page, title: string) => page.getByRole("listitem").filter({ has: page.getByRole("button", { name: new RegExp(`^${title}`) }) });
@@ -32,7 +32,8 @@ test("budget: planned cost from costs and rates, time logged, actual cost, over 
   // Overview: 1,000 set on T1 plus 50/h times Sam's 8 hours.
   await page.goto(`/p/${id}`);
   await live(page);
-  const budget = page.locator('[aria-label="Budget"]');
+  await openSection(page, "Budget");
+  const budget = page.getByRole("region", { name: "Budget", exact: true });
   await expect(budget.getByText("Planned", { exact: true })).toBeVisible();
   await expect(budget.locator("dd").first()).toHaveText("$1,400");
 
@@ -59,6 +60,7 @@ test("budget: planned cost from costs and rates, time logged, actual cost, over 
 
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Budget");
   await expect(budget.getByText("Heading $200 over the plan (14%).")).toBeVisible();
   await expect(budget.getByText("2.5 h logged.")).toBeVisible();
   await shot("2-overview");

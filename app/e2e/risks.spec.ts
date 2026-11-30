@@ -1,6 +1,6 @@
 /** Step J3: the risk log with its heat map, adding a risk from the AI check, and the dashboard count. */
 import { expect, test } from "@playwright/test";
-import { addPlan, KITCHEN, openView, signIn } from "./helpers";
+import { addPlan, KITCHEN, openSection, openView, signIn } from "./helpers";
 
 test("risk log: add a high risk, see it on the heat map, close it; add one from the AI check", async ({ page }, info) => {
   const shot = (name: string) => `e2e/.results/shots/${info.project.name}-j3-${name}.png`;
@@ -39,12 +39,10 @@ test("risk log: add a high risk, see it on the heat map, close it; add one from 
   if (process.env.SHOTS) await page.screenshot({ path: shot("risks"), fullPage: true });
   await cell.click();
 
-  // The dashboard counts open risks and issues (desktop); closing one updates it.
-  if (info.project.name === "desktop") {
-    await openView(page, "Overview");
-    await expect(page.getByRole("region", { name: "Key numbers" }).getByRole("link", { name: "1 risk, 1 issue" })).toBeVisible();
-    await page.getByRole("region", { name: "Key numbers" }).getByRole("link", { name: "1 risk, 1 issue" }).click();
-  }
+  // The Overview's key numbers count open risks and issues (on every screen); closing one updates it.
+  await openView(page, "Overview");
+  await expect(page.getByRole("region", { name: "Key numbers" }).getByRole("link", { name: "1 risk, 1 issue" })).toBeVisible();
+  await page.getByRole("region", { name: "Key numbers" }).getByRole("link", { name: "1 risk, 1 issue" }).click();
   await log.getByRole("listitem", { name: "Risk: Cabinets arrive damaged" }).getByRole("button", { name: "Close" }).click();
   await expect(log.getByRole("listitem", { name: "Risk: Cabinets arrive damaged" })).toHaveCount(0); // showing open ones
   await expect(map.getByRole("button", { name: "Likelihood 4, impact 5: 0 open risks, high" })).toBeDisabled();
@@ -53,6 +51,7 @@ test("risk log: add a high risk, see it on the heat map, close it; add one from 
 
   // A risk the AI check found goes into the log in one click.
   await openView(page, "Overview");
+  await openSection(page, "Plan Check");
   const check = page.getByRole("region", { name: "Plan Check" });
   await check.getByRole("button", { name: "Run AI check" }).click();
   await check.getByRole("button", { name: "Add to risk log" }).first().click();

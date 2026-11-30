@@ -49,3 +49,11 @@ export async function planAction(page: Page, name: string) {
   await more.click();
   await page.getByRole("menu").getByRole("menuitem", { name, exact: true }).click();
 }
+
+/** Opens an Overview section (Budget, Baseline, Plan Check, ...) by its header button, if it isn't open already. */
+export async function openSection(page: Page, label: string) {
+  const button = page.getByRole("region", { name: label, exact: true }).getByRole("button", { name: label, exact: true });
+  await button.waitFor();
+  if ((await button.getAttribute("aria-expanded")) === "false") await button.click();
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+}

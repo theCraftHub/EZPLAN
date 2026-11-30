@@ -1,6 +1,6 @@
 /** AI features against the scripted engine in the test server (no network). */
 import { expect, test, type Page } from "@playwright/test";
-import { addPlan, KITCHEN, openView, signIn } from "./helpers";
+import { addPlan, KITCHEN, openSection, openView, signIn } from "./helpers";
 
 const live = (page: Page) => expect(page.getByRole("status").filter({ hasText: /^Live/ })).toBeVisible();
 
@@ -9,6 +9,7 @@ test("AI check: add a suggested step, dismiss one for good, and bring it back", 
   const id = await addPlan(page, KITCHEN);
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Plan Check");
   const check = page.getByRole("region", { name: "Plan Check" });
   await check.getByRole("button", { name: "Run AI check" }).click();
   const list = check.getByRole("list", { name: "AI suggestions" });
@@ -46,12 +47,14 @@ test("free Plan Check tips can be turned off for the project too", async ({ page
   const id = await addPlan(page, KITCHEN);
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Plan Check");
   const check = page.getByRole("region", { name: "Plan Check" });
   const tip = check.getByRole("listitem", { name: /No availability is set for Jordan/ });
   await tip.getByRole("checkbox", { name: "Don't suggest this on this project again" }).check();
   await tip.getByRole("button", { name: "Dismiss" }).click();
   await page.reload();
   await live(page);
+  await openSection(page, "Plan Check");
   await expect(check.getByRole("listitem", { name: /No availability is set for Jordan/ })).toHaveCount(0);
   await expect(check.getByText("Hidden suggestions (1)")).toBeVisible();
 });
@@ -80,11 +83,13 @@ test("a plan the AI declines twice is held for review: the banner shows and AI s
   const id = await addPlan(page, KITCHEN.replace("Kitchen Remodel", "Kitchen [refuse]"));
   await page.goto(`/p/${id}`);
   await live(page);
+  await openSection(page, "Plan Check");
   await page.getByRole("region", { name: "Plan Check" }).getByRole("button", { name: "Run AI check" }).click();
   await expect(page.getByText(/waiting for a safety review/).first()).toBeVisible();
   await page.reload();
   await live(page);
   await expect(page.getByText(/This plan is waiting for a safety review/).first()).toBeVisible();
+  await openSection(page, "Plan Check");
   await expect(page.getByRole("region", { name: "Plan Check" }).getByRole("button", { name: /Run AI check|Run again/ })).toHaveCount(0);
   // The plan itself keeps working.
   await openView(page, "Checklist");

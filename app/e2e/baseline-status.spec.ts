@@ -1,6 +1,6 @@
 /** Step J1: set a baseline, see slips against it, post a status update and see it in the history. */
 import { expect, test } from "@playwright/test";
-import { addPlan, KITCHEN, openView, signIn } from "./helpers";
+import { addPlan, KITCHEN, openSection, openView, signIn } from "./helpers";
 
 test("set baseline, slip a task and see it; post an amber status update and see it on the plan", async ({ page }, info) => {
   const shot = (name: string) => `e2e/.results/shots/${info.project.name}-j1-${name}.png`;
@@ -10,6 +10,7 @@ test("set baseline, slip a task and see it; post an amber status update and see 
   await page.getByRole("status").filter({ hasText: /^Live/ }).waitFor();
 
   // No baseline yet; set one.
+  await openSection(page, "Baseline");
   const baseline = page.getByRole("region", { name: "Baseline" });
   await expect(baseline.getByText(/No baseline yet/)).toBeVisible();
   await baseline.getByRole("button", { name: "Set baseline" }).click();
@@ -27,6 +28,7 @@ test("set baseline, slip a task and see it; post an amber status update and see 
   await expect(row("Get three contractor quotes").getByText(/vs baseline/)).toHaveCount(0); // earlier work is unchanged
   if (process.env.SHOTS) await page.screenshot({ path: shot("checklist"), fullPage: true });
   await openView(page, "Overview");
+  await openSection(page, "Baseline");
   await expect(baseline.getByText("3 working days late")).toBeVisible();
   await expect(baseline.getByText(/· 3 tasks slipped/)).toBeVisible(); // milestones and finished work aren't counted
 
@@ -36,6 +38,7 @@ test("set baseline, slip a task and see it; post an amber status update and see 
   await baseline.getByRole("button", { name: "Cancel" }).click();
 
   // Post a status update from the report, choosing amber.
+  await openSection(page, "Latest status update");
   const latest = page.getByRole("region", { name: "Latest status update" });
   await expect(latest.getByText("No status update yet.")).toBeVisible();
   await latest.getByRole("link", { name: "Write and post an update" }).click();
@@ -50,6 +53,7 @@ test("set baseline, slip a task and see it; post an amber status update and see 
   if (process.env.SHOTS) await page.screenshot({ path: shot("report"), fullPage: true });
 
   await openView(page, "Overview");
+  await openSection(page, "Latest status update");
   await expect(latest.getByText("Quotes slipped 3 days")).toBeVisible();
   if (process.env.SHOTS) await page.screenshot({ path: shot("overview"), fullPage: true });
 });
