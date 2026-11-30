@@ -289,7 +289,8 @@ function FirstStep({ org, goTo }: StepProps) {
       alt={<Button variant="ghost" onClick={() => void goTo("live", first ? { firstPlanId: first.id } : {})}>{first ? "Keep this plan" : "Skip for now"}</Button>}
       nextLabel={choice === "starter" ? `Make "${t.name}"` : "Open"}
       next={async () => {
-        if (choice !== "starter") { await api.saveOnboarding(org.id, { step: "live" }); go(`/new?ws=${encodeURIComponent(ws)}`); return; }
+        // The chosen way opens directly, and saving the plan comes back here for Go live.
+        if (choice !== "starter") { go(`/new?ws=${encodeURIComponent(ws)}&start=${choice === "ai" ? "conversation" : "paste"}&setup=${encodeURIComponent(org.id)}`); return; }
         const made = await api.createPlan(templateText(t.id, todayLocal(), t.id === "blank" ? "First plan" : t.name), {}, undefined, ws);
         await goTo("live", { firstPlanId: made.id });
       }}
@@ -303,7 +304,7 @@ function FirstStep({ org, goTo }: StepProps) {
           </label>
         )}
         <Choice name="first" checked={choice === "ai"} onPick={() => setChoice("ai")} label="Use my AI assistant" hint="Paste our prompt into a chat where you planned something." />
-        <Choice name="first" checked={choice === "file"} onPick={() => setChoice("file")} label="Import a plan file or spreadsheet" hint="From another planning tool, a spreadsheet, or a plan file." />
+        <Choice name="first" checked={choice === "file"} onPick={() => setChoice("file")} label="Paste or open a plan" hint={`An AI assistant's reply, or a ${BRAND.fileExtensions[0]} plan file.`} />
       </div>
     </Frame>
   );

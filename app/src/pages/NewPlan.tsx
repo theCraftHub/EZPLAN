@@ -7,7 +7,7 @@ import { ArrowLeft, Check, ClipboardCopy, Copy, FileUp, LayoutTemplate, Messages
 import { BRAND, FILE_EXTENSIONS, generatePrompt, pastPlanText, splitMasterText, TEMPLATES, templateText, WIZARD_QUESTIONS, wizardPrompt, type WizardAnswers } from "@rakuplan/shared";
 import { api, ApiError, type ImportPreview, type Me, type People, type PlanSummary } from "../lib/api";
 import { longDate, plural } from "../lib/format";
-import { useRouter } from "../lib/router";
+import { Link, useRouter } from "../lib/router";
 import { HoursPicker } from "../ui/HoursPicker";
 import { Button, Card, Notice, PageTitle } from "../ui/kit";
 
@@ -17,8 +17,13 @@ const MAX_FILE = 1_000_000;
 export function NewPlan({ me }: { me: Me }) {
   const { go } = useRouter();
   // "Reuse as template" from Home opens here with that plan chosen (/new?from=<id>).
-  const [step, setStep] = useState<Step>(() => (new URLSearchParams(location.search).get("from") ? "past" : "start"));
-  const [prompt, setPrompt] = useState("");
+  const q = new URLSearchParams(location.search);
+  // Business setup sends people here with their choice made (start=conversation|paste) and its id
+  // (setup=<org>), so they don't choose twice and come back to setup afterwards.
+  const setup = q.get("setup");
+  const first: Step = q.get("from") ? "past" : q.get("start") === "conversation" ? "conversation" : q.get("start") === "paste" ? "paste" : "start";
+  const [step, setStep] = useState<Step>(first);
+  const [prompt, setPrompt] = useState(() => (first === "conversation" ? generatePrompt({ source: "conversation" }) : ""));
   const [fromWizard, setFromWizard] = useState(false);
   const [text, setText] = useState("");
   const [fileName, setFileName] = useState<string | undefined>();
@@ -57,6 +62,7 @@ export function NewPlan({ me }: { me: Me }) {
       // From business setup: the plan goes into the company workspace (/new?ws=…).
       const ws = new URLSearchParams(location.search).get("ws") ?? undefined;
       const r = await api.createPlan(text, withPeople, fileName, ws);
+      if (setup) { await api.saveOnboarding(setup, { step: "live", firstPlanId: r.id }).catch(() => {}); go(`/business/${setup}/live`, { replace: true }); return; }
       go(`/p/${r.id}`, { replace: true });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Couldn't save. Check your connection and try again.");
@@ -64,10 +70,16 @@ export function NewPlan({ me }: { me: Me }) {
     }
   };
 
-  const back = (to: Step) => () => { setError(""); setStep(to); };
+  const back = (to: Step) => () => { setError(""); if (setup && to === "start" && step === first) { go(`/business/${setup}/first`); return; } setStep(to); };
 
   return (
     <>
+      {setup && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-primary-soft px-4 py-2 text-sm font-semibold text-primary-ink">
+          <span>Business setup · Step 5 of 6: First plan</span>
+          <Link to={`/business/${setup}/first`} className="flex min-h-11 items-center underline">Back to setup</Link>
+        </div>
+      )}
       <PageTitle title="New plan" sub={step === "start" ? "Most people start from a chat where they've already talked the project through." : undefined} />
       {error && <Notice tone="bad">{error}</Notice>}
       {step === "start" && <Start onPick={(s) => { setFromWizard(false); if (s === "conversation") setPrompt(generatePrompt({ source: "conversation" })); setStep(s); }} />}
@@ -86,7 +98,7 @@ export function NewPlan({ me }: { me: Me }) {
           {master.warnings!.length > 0 && <Notice tone="warn">{master.warnings!.join(" ")}</Notice>}
           <div className="flex flex-wrap gap-2">
             <Button variant="secondary" onClick={back("paste")}><ArrowLeft aria-hidden size={18} /> Back</Button>
-            <Button disabled={busy} onClick={() => { setBusy(true); setError(""); api.importMaster(text, false, new URLSearchParams(location.search).get("ws") ?? undefined).then((r) => go(`/m/${r.id}`, { replace: true })).catch((e) => { setError(e instanceof ApiError ? e.message : "Couldn't save."); setBusy(false); }); }}>{busy ? "Saving…" : "Save the master plan"}</Button>
+            <Button disabled={busy} onClick={() => { setBusy(true); setError(""); api.importMaster(text, false, new URLSearchParams(location.search).get("ws") ?? undefined).then(async (r) => { if (setup) { await api.saveOnboarding(setup, { step: "live", firstPlanId: r.id }).catch(() => {}); go(`/business/${setup}/live`, { replace: true }); return; } go(`/m/${r.id}`, { replace: true }); }).catch((e) => { setError(e instanceof ApiError ? e.message : "Couldn't save."); setBusy(false); }); }}>{busy ? "Saving…" : "Save the master plan"}</Button>
           </div>
         </Card>
       )}
