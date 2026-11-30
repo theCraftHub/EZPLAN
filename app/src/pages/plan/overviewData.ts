@@ -46,9 +46,13 @@ export function needsAttention(i: {
   }
 
   const slipped = tasks.filter((t) => isOpen(t) && (i.math.variance.get(t.id) ?? 0) > 0);
-  if (slipped.length) out.push({ kind: "slipped", text: `${plural(slipped.length, "task is", "tasks are")} behind the baseline`, to: `${base}/checklist` });
+  if (slipped.length) {
+    const days = i.math.progress.baselineVarianceDays ?? 0;
+    const finish = days > 0 ? `, finish +${plural(days, "working day", "working days")}` : "";
+    out.push({ kind: "slipped", text: `${plural(slipped.length, "task is", "tasks are")} behind the baseline${finish}`, to: `${base}/checklist` });
+  }
 
-  if (i.overBy > 0) out.push({ kind: "budget", text: `${i.plan.title} ${money(i.overBy, i.currency)} over budget`, to: "#section-budget" });
+  if (i.overBy > 0) out.push({ kind: "budget", text: `Heading ${money(i.overBy, i.currency)} over budget`, to: "#section-budget" });
   if (i.statusUpdateOverdue) out.push({ kind: "update", text: "A status update is due", to: `${base}/report` });
   if (i.openIssues > 0) out.push({ kind: "issues", text: `${plural(i.openIssues, "open issue", "open issues")} in the risk log`, to: `${base}/risks` });
   for (const f of i.math.check.findings) if (f.severity === "problem") out.push({ kind: "problem", text: f.message, to: "#section-check" });
