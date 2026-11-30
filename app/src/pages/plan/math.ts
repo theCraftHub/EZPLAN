@@ -5,9 +5,15 @@ import { allTasks, baselineVariance, crossRef, checkPlan, explainStart, levelPla
 /** A plan inside a master: its key and the master as its people may see it. */
 export type MasterView = { key: string; parts: MasterPart[]; people: Record<string, PersonAvailability> };
 
-export function usePlanMath(plan: Plan | null, ctx: { workWeek: WorkWeek; today: string; people: Record<string, PersonAvailability>; master?: MasterView | null } | null) {
-  return useMemo(() => {
-    if (!plan || !ctx) return null;
+export type PlanMathCtx = { workWeek: WorkWeek; today: string; people: Record<string, PersonAvailability>; master?: MasterView | null };
+
+export function usePlanMath(plan: Plan | null, ctx: PlanMathCtx | null) {
+  return useMemo(() => (plan && ctx ? planMath(plan, ctx) : null), [plan, ctx]);
+}
+
+/** The pure part of usePlanMath, so it can run without React (tests, other pages). */
+export function planMath(plan: Plan, ctx: PlanMathCtx) {
+  {
     const opts = { workWeek: ctx.workWeek, today: ctx.today, people: ctx.people };
     // Inside a master plan, dates come from the whole master (this plan's latest edits included).
     const m = ctx.master;
@@ -40,5 +46,5 @@ export function usePlanMath(plan: Plan | null, ctx: { workWeek: WorkWeek; today:
     // Working days each task's finish moved against its baseline (+ later, - earlier).
     const variance = baselineVariance(plan, schedule, opts);
     return { schedule, progress, check, ready, nextMilestone, byId, why, variance, dep, waiting };
-  }, [plan, ctx]);
+  }
 }
