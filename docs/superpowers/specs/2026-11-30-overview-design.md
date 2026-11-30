@@ -60,7 +60,7 @@ Get more from this plan:  [Set baseline] [Add costs] [Post an update]
    Set baseline (no baseline), Add costs (plan has no money), Post an update (no update yet).
    Set baseline and Add costs open their section and scroll to it; Post an update goes to the report.
 5. **Sections**, collapsible, in this order: Milestones, Workload, Budget, Baseline, Latest status
-   update, Plan Check (header shows score and how many tips), Try a change, Recent activity. Each
+   update, Plan Check (header shows the score; tips are counted inside the section, where dismissals are known), Try a change, Recent activity. Each
    header shows a one-line summary when closed (e.g. "Budget: $1,200 of $1,400"). Open/closed state
    is remembered per person (account preference, like today's widget layout). Default: all closed.
    "Customize" (both platforms) lets you hide sections and move them up or down.
