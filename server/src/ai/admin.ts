@@ -43,6 +43,8 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
     const member = await roleIn(ws, user.id);
     const guest = member ? null : await db.first(`SELECT 1 AS x FROM plan_members pm JOIN plans p ON p.id = pm.plan_id WHERE pm.user_id = ? AND p.workspace_id = ? LIMIT 1`, [user.id, ws]);
     if (!member && !guest) return c.json(noWs, 404);
+    // People who manage credits here give themselves more in AI credits; asking themselves makes no sense.
+    if (canManageAiCredits(member)) return c.json({ error: "You manage AI credits here, so you can add more yourself in AI credits." }, 400);
     const b = await c.req.json<{ checks?: unknown; reports?: unknown; note?: unknown }>().catch(() => null);
     const checks = positive(b?.checks ?? 0, 500);
     const reports = positive(b?.reports ?? 0, 500);

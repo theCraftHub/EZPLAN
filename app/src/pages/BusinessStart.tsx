@@ -48,8 +48,13 @@ const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base 
 const todayLocal = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 const message = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
 
-export function BusinessStart({ me, orgId, step }: { me: Me; orgId?: string; step?: string }) {
+export function BusinessStart({ me, orgId, step, onMe }: { me: Me; orgId?: string; step?: string; onMe?: (m: Me) => void }) {
   const { go } = useRouter();
+  // A company made in this visit isn't in the account details yet (admin console link, AI credits):
+  // fetch them again once, so every page knows the person runs it.
+  useEffect(() => {
+    if (orgId && onMe && !me.orgs?.some((o) => o.id === orgId)) void api.me().then(onMe).catch(() => {});
+  }, [orgId]); // eslint-disable-line react-hooks/exhaustive-deps
   const [org, setOrg] = useState<OrgDetail | null>(null);
   const [error, setError] = useState("");
   const reload = () => (orgId ? api.org(orgId).then(setOrg).catch((e: Error) => setError(e.message)) : Promise.resolve());

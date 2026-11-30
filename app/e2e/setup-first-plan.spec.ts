@@ -31,3 +31,16 @@ test("first plan from setup: no second choice, back to setup, save returns to Go
   await expect(page).toHaveURL(new RegExp(`/business/${org}/live$`));
   await expect(page.getByText(/First plan: Kitchen Remodel/)).toBeVisible();
 });
+
+test("a company made in this visit shows up in Settings without reloading", async ({ page }, info) => {
+  const company = `Same Visit ${info.project.name}${Date.now() % 100000}`;
+  await signIn(page, "Sam Okoye");
+  await page.goto("/business/start");
+  await page.getByLabel("Company name").fill(company);
+  await page.getByLabel("Industry").selectOption("Construction");
+  await page.getByLabel("People who will use it").fill("3");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("Step 2 of 6: Domain")).toBeVisible();
+  await page.getByRole("link", { name: "Settings" }).filter({ visible: true }).first().click();
+  await expect(page.getByRole("region", { name: "Admin console" }).getByRole("link", { name: company })).toBeVisible();
+});

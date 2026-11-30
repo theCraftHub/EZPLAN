@@ -40,6 +40,8 @@ export function aiAdminContract(hostName: string, factory: HostFactory) {
       expect(asked.status).toBe(201);
       expect((await req("POST", `/api/workspaces/${ws}/ai/requests`, { checks: 1 }, SAM)).status).toBe(409); // one waiting at a time
       expect((await req("POST", `/api/workspaces/${ws}/ai/requests`, { checks: 1 }, KIM)).status).toBe(404); // not in this workspace at all
+      const self = await req("POST", `/api/workspaces/${ws}/ai/requests`, { checks: 5 }, ALEX); // a credit manager can't ask themselves
+      expect([self.status, self.body.error]).toEqual([400, "You manage AI credits here, so you can add more yourself in AI credits."]);
 
       const mine = (await req("GET", `/api/workspaces/${ws}/ai/requests`, undefined, SAM)).body;
       expect(mine).toMatchObject({ canManage: false, approvers: ["Alex"], requests: [{ name: "Sam", checks: 3, status: "pending" }] });

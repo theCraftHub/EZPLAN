@@ -2,13 +2,14 @@
 import { useEffect, useState } from "react";
 import { Send } from "lucide-react";
 import { api, ApiError, type CreditRequest } from "../lib/api";
+import { Link } from "../lib/router";
 import { Button, Notice } from "../ui/kit";
 
 export const numberInput = "h-11 w-20 rounded-xl border border-line bg-surface px-2 text-center font-semibold";
 
 /** `offer` shows the button (when running low); answers to earlier requests show either way. */
 export function AskForMore({ workspaceId, defaultOpen = false, offer = true }: { workspaceId: string; defaultOpen?: boolean; offer?: boolean }) {
-  const [info, setInfo] = useState<{ approvers: string[]; requests: CreditRequest[] } | null>(null);
+  const [info, setInfo] = useState<{ canManage: boolean; approvers: string[]; requests: CreditRequest[] } | null>(null);
   const [open, setOpen] = useState(defaultOpen);
   const [checks, setChecks] = useState("20");
   const [reports, setReports] = useState("0");
@@ -36,6 +37,8 @@ export function AskForMore({ workspaceId, defaultOpen = false, offer = true }: {
   };
 
   if (!info) return null;
+  // People who manage credits here add their own; there's no one to ask.
+  if (info.canManage) return <Link to={`/admin/ai/${workspaceId}`} className="self-start text-sm font-semibold text-primary underline">Manage AI credits and see spending</Link>;
   return (
     <div className="flex flex-col gap-2">
       {pending && <Notice>Asked for {describe(pending)}. Waiting for {who}.</Notice>}
