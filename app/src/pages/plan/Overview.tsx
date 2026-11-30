@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronRight, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { money, type Op, type PersonAvailability, type Plan, type WorkWeek } from "@rakuplan/shared";
-import { api, type UpdateState } from "../../lib/api";
+import { api, type AiState, type UpdateState } from "../../lib/api";
 import { plural, shortDate } from "../../lib/format";
 import { Link } from "../../lib/router";
 import { Button, Card } from "../../ui/kit";
@@ -35,9 +35,12 @@ export function Overview(p: Props) {
   const budget = usePlanBudget(plan, planId, people, workWeek);
   const workload = useWorkload(plan, math, people, workWeek, today);
   const activity = useActivity(planId, version + tick).items;
+  // Problems the person chose not to see again stay out of Needs attention too. Plan Check reports each change here.
+  const [suppressions, setSuppressions] = useState<AiState["suppressions"]>([]);
+  useEffect(() => { void api.ai(planId).then((a) => setSuppressions(a.suppressions)).catch(() => {}); }, [planId]);
   const attention = useMemo(
-    () => needsAttention({ plan, math, planId, me, manager, statusUpdateOverdue: statusUpdate.overdue, openIssues: raidOpen.issues, overBy: budget.overBy, currency: budget.currency }),
-    [plan, math, planId, me, manager, statusUpdate.overdue, raidOpen.issues, budget.overBy, budget.currency],
+    () => needsAttention({ plan, math, planId, me, manager, statusUpdateOverdue: statusUpdate.overdue, openIssues: raidOpen.issues, overBy: budget.overBy, currency: budget.currency, suppressions }),
+    [plan, math, planId, me, manager, statusUpdate.overdue, raidOpen.issues, budget.overBy, budget.currency, suppressions],
   );
   const coming = useMemo(() => comingUp(plan, math, today), [plan, math, today]);
 
@@ -46,6 +49,10 @@ export function Overview(p: Props) {
   // so a bad connection never replaces what the person saved.
   const [prefs, setPrefs] = useState<SectionPrefs | null>(null);
   const savable = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Saves go one after another, so the server always ends with the last thing the screen showed.
+  const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const write = (value: SectionPrefs) => { writes.current = writes.current.then(() => api.setPref(SECTIONS_PREF, value)).catch(() => {}); };
   const early = useRef<SectionId[]>([]); // sections asked for (setup buttons, Needs attention) before the choice loaded
   const [customizing, setCustomizing] = useState(false);
   const [target, setTarget] = useState<SectionId | null>(null);
@@ -54,11 +61,12 @@ export function Overview(p: Props) {
     const loaded = (value: SectionPrefs, ok: boolean) => {
       if (!on) return;
       savable.current = ok;
+      setLoadFailed(!ok);
       const asked = early.current;
       early.current = [];
       const next = asked.length ? reveal(value, asked) : value;
       setPrefs(next);
-      if (asked.length && ok) void api.setPref(SECTIONS_PREF, next).catch(() => {});
+      if (asked.length && ok) write(next);
     };
     api.getPref(SECTIONS_PREF).then((r) => loaded(normalizeSections(r.value), true)).catch(() => loaded(normalizeSections(null), false));
     return () => { on = false; };
@@ -73,7 +81,7 @@ export function Overview(p: Props) {
     setTarget(null);
   }, [target, prefs]);
   const shown = prefs ?? normalizeSections(null);
-  const save = (next: SectionPrefs) => { setPrefs(next); if (savable.current) void api.setPref(SECTIONS_PREF, next).catch(() => {}); };
+  const save = (next: SectionPrefs) => { setPrefs(next); if (savable.current) write(next); };
   const toggle = (id: SectionId) => save({ ...shown, open: shown.open.includes(id) ? shown.open.filter((x) => x !== id) : [...shown.open, id] });
   /** Opens a section (showing it if hidden), then scrolls to it and focuses its header: for setup buttons and Needs attention lines. */
   const goTo = (id: SectionId) => {
@@ -94,7 +102,7 @@ export function Overview(p: Props) {
   const summary: Record<SectionId, string> = {
     milestones: math.nextMilestone ? `Next: ${math.nextMilestone.task.title}, ${shortDate(math.nextMilestone.date)}` : "None",
     workload: busiest && busiest.booked > 0 ? `${busiest.name} ${busiest.booked} of ${busiest.available} h` : "No work booked",
-    budget: hasBudget(budget) ? `${money(budget.actual, budget.currency)} of ${money(budget.planned, budget.currency)}` : "Not set up",
+    budget: !budget.hasMoney ? (budget.loggedHours > 0 ? `${budget.loggedHours} h logged` : "Not set up") : hasBudget(budget) ? `${money(budget.actual, budget.currency)} of ${money(budget.planned, budget.currency)}` : "Not set up",
     baseline: !plan.baselineSet || v === null ? "Not set up" : v === 0 ? "On the baseline" : v > 0 ? `${plural(v, "working day")} late` : `${plural(-v, "working day")} early`,
     update: last ? `${RAG_WORD[last.rag].split(":")[0]} · ${shortDate(localDay(last.at))}` : "None yet",
     check: `${math.check.score} / 100`,
@@ -108,7 +116,7 @@ export function Overview(p: Props) {
       case "budget": return <BudgetCard b={budget} planId={planId} />;
       case "baseline": return <Baseline plan={plan} math={math} planId={planId} canEdit={canEdit} />;
       case "update": return <LatestUpdate planId={planId} state={statusUpdate} />;
-      case "check": return <PlanCheck planId={planId} plan={plan} math={math} canEdit={canEdit} edit={edit} />;
+      case "check": return <PlanCheck planId={planId} onSuppressions={setSuppressions} plan={plan} math={math} canEdit={canEdit} edit={edit} />;
       case "whatif": return inMaster
         ? <p className="m-0 text-sm text-ink-2">This plan is part of a master plan, so its dates depend on the others. Try changes from the master plan's Overview.</p>
         : <TryChange plan={plan} planId={planId} people={people} workWeek={workWeek} today={today} canEdit={canEdit} edit={edit} />;
@@ -166,10 +174,11 @@ export function Overview(p: Props) {
           </Card>
         </div>
       )}
+      {loadFailed && <p role="status" className="m-0 text-sm text-ink-2">Couldn't load your saved sections. Changes here won't be kept.</p>}
       {prefs && (visible.length === 0
         ? <p className="m-0 text-[15px] text-ink-2">All sections are hidden. Use Customize to show them again.</p>
         : (
-          <div className="grid grid-cols-[minmax(0,1fr)] gap-3 lg:grid-cols-2 lg:items-start">
+          <div className="gap-3 lg:columns-2 lg:gap-x-3 [&>*]:mb-3">
             {visible.map((id) => <Section key={id} id={id} label={sectionLabel(id)} summary={summary[id]} keep={id === "check"} open={shown.open.includes(id)} onToggle={() => toggle(id)}>{body(id)}</Section>)}
           </div>
         ))}
@@ -182,7 +191,7 @@ function Section({ id, label, summary, keep = false, open, onToggle, children }:
   const name = `section-${id}-label`;
   const sum = !open || keep; // Plan Check keeps its score in the header while open
   return (
-    <section id={`section-${id}`} aria-labelledby={name} className={`min-w-0 scroll-mt-24 rounded-2xl bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line/60 ${open ? "lg:col-span-2" : ""}`}>
+    <section id={`section-${id}`} aria-labelledby={name} className={`min-w-0 scroll-mt-24 rounded-2xl bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line/60 break-inside-avoid`}>
       <h2 className="m-0 text-base">
         <button type="button" aria-expanded={open} aria-controls={`section-${id}-body`} aria-labelledby={name} aria-describedby={sum ? `section-${id}-summary` : undefined} onClick={onToggle} className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-4 py-2.5 text-left hover:bg-surface-2">
           <ChevronRight aria-hidden size={18} className={`shrink-0 text-muted motion-safe:transition-transform ${open ? "rotate-90" : ""}`} />

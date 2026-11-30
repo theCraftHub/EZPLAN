@@ -1,5 +1,5 @@
 /** What the Overview puts first: things that need the viewer now, and work coming up. */
-import { allTasks, awaitingApproval, money, sameName, type Plan, type Task, type TaskStatus } from "@rakuplan/shared";
+import { allTasks, awaitingApproval, isSuppressed, money, sameName, type Plan, type Suppression, type Task, type TaskStatus } from "@rakuplan/shared";
 import type { planMath } from "./math";
 
 type Math = NonNullable<ReturnType<typeof planMath>>;
@@ -25,13 +25,17 @@ export function needsAttention(i: {
   openIssues: number;
   overBy: number;
   currency: string | null;
+  /** What the person chose not to be told about again (Plan Check's "Don't suggest this on this project again"). */
+  suppressions?: readonly Suppression[];
 }): AttentionItem[] {
   const out: AttentionItem[] = [];
   const base = `/p/${i.planId}`;
   const tasks = allTasks(i.plan);
   const task = (id: string) => `${base}/checklist?task=${encodeURIComponent(id)}`;
 
-  const overdue = tasks.filter((t) => isOpen(t) && i.math.schedule.tasks.get(t.id)?.overdue);
+  // Most urgent first: the oldest due date (or planned finish) leads.
+  const dueDay = (t: Task) => (t.due ?? i.math.schedule.tasks.get(t.id)?.end ?? "").slice(0, 10);
+  const overdue = tasks.filter((t) => isOpen(t) && i.math.schedule.tasks.get(t.id)?.overdue).sort((a, b) => dueDay(a).localeCompare(dueDay(b)) || a.id.localeCompare(b.id));
   for (const t of overdue.slice(0, OVERDUE_LINES)) {
     out.push({ kind: "overdue", text: `${t.title || t.id} is overdue${t.owner ? ` (${t.owner})` : ""}`, to: task(t.id), taskId: t.id });
   }
@@ -45,7 +49,8 @@ export function needsAttention(i: {
     if (others.length) out.push({ kind: "approvals", text: `${plural(others.length, "task waits", "tasks wait")} for approval`, to: `${base}/checklist` });
   }
 
-  const slipped = tasks.filter((t) => isOpen(t) && (i.math.variance.get(t.id) ?? 0) > 0);
+  // Tasks only, as the Baseline section counts them: milestones move with the work before them.
+  const slipped = tasks.filter((t) => isOpen(t) && !t.milestone && (i.math.variance.get(t.id) ?? 0) > 0);
   if (slipped.length) {
     const days = i.math.progress.baselineVarianceDays ?? 0;
     const finish = days > 0 ? `, finish +${plural(days, "working day", "working days")}` : "";
@@ -55,7 +60,10 @@ export function needsAttention(i: {
   if (i.overBy > 0) out.push({ kind: "budget", text: `Heading ${money(i.overBy, i.currency)} over budget`, to: "#section-budget" });
   if (i.statusUpdateOverdue) out.push({ kind: "update", text: "A status update is due", to: `${base}/report` });
   if (i.openIssues > 0) out.push({ kind: "issues", text: `${plural(i.openIssues, "open issue", "open issues")} in the risk log`, to: `${base}/risks` });
-  for (const f of i.math.check.findings) if (f.severity === "problem") out.push({ kind: "problem", text: f.message, to: "#section-check" });
+  for (const f of i.math.check.findings) {
+    if (f.severity !== "problem" || isSuppressed({ kind: "tip", text: f.message, taskIds: f.taskIds }, i.suppressions ?? [])) continue;
+    out.push({ kind: "problem", text: f.message, to: "#section-check" });
+  }
   return out;
 }
 

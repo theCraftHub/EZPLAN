@@ -77,6 +77,31 @@ describe("needsAttention", () => {
     for (const i of mgr) expect(i.text).not.toContain("\u2014");
   });
 
+  it("leaves out Plan Check problems the person chose not to see again", () => {
+    const { plan, math } = build("## P1: A\n- [ ] T1: One (1d)", "2026-12-01");
+    const findings = [
+      { code: "a", severity: "problem" as const, message: "Task T1 has no owner assigned yet", taskIds: ["T1"] },
+      { code: "b", severity: "problem" as const, message: "Nothing depends on the final handover", taskIds: [] },
+    ];
+    const m = { ...math, check: { score: 50, findings } };
+    expect(needsAttention({ ...base, plan, math: m }).filter((i) => i.kind === "problem")).toHaveLength(2);
+    const hidden = needsAttention({ ...base, plan, math: m, suppressions: [{ kind: "tip", text: "Task T1 has no owner assigned yet", taskIds: ["T1"] }] }).filter((i) => i.kind === "problem");
+    expect(hidden.map((i) => i.text)).toEqual(["Nothing depends on the final handover"]);
+  });
+
+  it("does not count slipped milestones, like the Baseline section", () => {
+    const body = "## P1: A\n- [ ] T1: Job (3d) @Kim\n  planned: 2026-12-01 → 2026-12-01\n- [ ] M1: Gate (milestone) depends: T1\n  planned: 2026-12-01 → 2026-12-01";
+    const { plan, math } = build(body, "2026-12-01", "baseline_set: 2026-12-01\n");
+    expect((math.variance.get("M1") ?? 0) > 0).toBe(true);
+    expect(needsAttention({ ...base, plan, math }).find((i) => i.kind === "slipped")?.text).toMatch(/^1 task is behind/);
+  });
+
+  it("lists the most overdue first", () => {
+    const body = "## P1: A\n- [ ] T1: Newer (1d) due: 2026-12-20\n- [ ] T2: Oldest (1d) due: 2026-12-05\n- [ ] T3: Middle (1d) due: 2026-12-10";
+    const { plan, math } = build(body, "2027-01-04");
+    expect(needsAttention({ ...base, plan, math }).map((i) => i.taskId)).toEqual(["T2", "T3", "T1"]);
+  });
+
   it("is empty when everything is done", () => {
     const { plan, math } = build("## P1: A\n- [x] T1: One (1d)\n- [x] T2: Two (1d)");
     expect(needsAttention({ ...base, plan, math })).toEqual([]);

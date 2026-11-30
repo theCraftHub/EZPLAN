@@ -24,13 +24,13 @@ interface Item {
   accept?: { label: string; run: () => void };
 }
 
-export function PlanCheck({ planId, plan, math, canEdit, edit }: { planId: string; plan: Plan; math: Math; canEdit: boolean; edit: (op: Op) => void }) {
+export function PlanCheck({ planId, plan, math, canEdit, edit, onSuppressions }: { onSuppressions?: (s: AiState["suppressions"]) => void; planId: string; plan: Plan; math: Math; canEdit: boolean; edit: (op: Op) => void }) {
   const [ai, setAi] = useState<AiState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [gone, setGone] = useState<Set<string>>(new Set());
   const [allTips, setAllTips] = useState(false);
-  const load = () => void api.ai(planId).then(setAi).catch(() => {});
+  const load = () => void api.ai(planId).then((a) => { setAi(a); onSuppressions?.(a.suppressions); }).catch(() => {});
   useEffect(load, [planId]); // eslint-disable-line react-hooks/exhaustive-deps
   const suppressed = ai?.suppressions ?? [];
 

@@ -92,7 +92,7 @@ export function ComingUp({ coming, today, planId, canEdit, edit }: { coming: { i
               <li key={t.id} className="flex items-center gap-3 border-t border-line py-2 first:border-t-0">
                 <span className="w-16 shrink-0 text-sm font-semibold text-ink-2 sm:w-20">{when}</span>
                 <div className="flex min-w-0 flex-1 flex-col">
-                  <Link to={`/p/${planId}/checklist?task=${encodeURIComponent(t.id)}`} className="flex items-center gap-1.5 text-[15px] font-semibold">{t.milestone && <MilestoneMark />}<span className="min-w-0 break-words">{t.title}</span></Link>
+                  <Link to={`/p/${planId}/checklist?task=${encodeURIComponent(t.id)}`} className="flex min-h-11 items-center gap-1.5 text-[15px] font-semibold">{t.milestone && <MilestoneMark />}<span className="min-w-0 break-words">{t.title}</span></Link>
                   <span className="flex flex-wrap items-center gap-x-1.5 text-sm text-muted">
                     {t.milestone && <span>Milestone</span>}
                     {meta && <span>{t.milestone ? `· ${meta}` : meta}</span>}

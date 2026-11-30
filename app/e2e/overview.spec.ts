@@ -21,6 +21,10 @@ const PROBLEMS = KITCHEN
 - [ ] T11: Pick tap (1d) @Priya
 `;
 
+test.afterEach(async ({ page }) => {
+  await page.request.put(PREF, { data: { value: null } }).catch(() => {});
+});
+
 test("same structure on every screen; problems first, each links to where you act; coming up is bounded", async ({ page }, info) => {
   await signIn(page, "Kim Park");
   await page.request.put(PREF, { data: { value: null } });
@@ -32,6 +36,8 @@ test("same structure on every screen; problems first, each links to where you ac
   expect(names.filter((n) => ["Key numbers", "Needs attention", "Coming up"].includes(n))).toEqual(["Key numbers", "Needs attention", "Coming up"]);
   await expect(page.getByRole("region", { name: /widget$/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Customize" })).toBeVisible(); // on phones too
+  await expect(page.getByRole("region", { name: "Key numbers" }).getByText("No baseline", { exact: true })).toBeVisible();
+  await expect(header(page, "Workload")).toHaveAccessibleDescription(/Jordan/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no sideways scrolling").toBe(true);
 
   const attention = page.getByRole("region", { name: "Needs attention" });
@@ -146,8 +152,6 @@ test("sections: closed by default, open and hidden and order remembered, a broke
   await live(page);
   await expect.poll(() => sectionOrder(page)).toEqual(["workload", "milestones", "budget", "baseline", "update", "check", "whatif"]);
   await expect(page.getByRole("region", { name: "Recent activity" })).toHaveCount(0);
-
-  await page.request.put(PREF, { data: { value: null } });
 });
 
 test("a finished plan: all clear, nothing coming up, no errors", async ({ page }, info) => {
@@ -180,12 +184,12 @@ test("if the saved sections can't load, changes stay on the page and nothing ove
   await openSection(page, "Milestones");
   await page.getByRole("group", { name: "Get more from this plan" }).getByRole("button", { name: "Add costs" }).click();
   await expect(header(page, "Budget")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByText("Couldn't load your saved sections. Changes here won't be kept.")).toBeVisible();
   await page.waitForTimeout(300);
   expect(writes).toEqual([]);
   await page.unroute("**/api/me/prefs/overview.sections");
   const saved = (await (await page.request.get(PREF)).json()) as { value: unknown };
   expect(saved.value).toEqual({ order: ["activity"], hidden: ["workload"], open: [] });
-  await page.request.put(PREF, { data: { value: null } });
 });
 
 test("Set baseline pressed before the saved sections arrive still opens, scrolls to and focuses Baseline, and keeps the saved order", async ({ page }, info) => {
@@ -205,5 +209,29 @@ test("Set baseline pressed before the saved sections arrive still opens, scrolls
   await expect.poll(async () => ((await (await page.request.get(PREF)).json()) as { value: { order: string[]; open: string[] } }).value).toMatchObject({ order: expect.arrayContaining(["activity"]), open: ["baseline"] });
   expect((((await (await page.request.get(PREF)).json()) as { value: { order: string[] } }).value.order)[0]).toBe("activity");
   await page.unroute("**/api/me/prefs/overview.sections");
+});
+
+test("quick clicks are saved in order, and Reset order restores the default", async ({ page }, info) => {
+  await signIn(page);
   await page.request.put(PREF, { data: { value: null } });
+  const id = await addPlan(page, KITCHEN.replace("title: Kitchen Remodel", `title: Quick Kitchen ${info.project.name}`));
+  await page.goto(`/p/${id}`);
+  await live(page);
+  const labels = ["Milestones", "Workload", "Budget"];
+  for (const l of labels) await header(page, l).click(); // three clicks, no waiting
+  for (const l of labels) await expect(header(page, l)).toHaveAttribute("aria-expanded", "true");
+  await page.waitForTimeout(500);
+  if (process.env.SHOTS) await page.screenshot({ path: `e2e/.results/shots/${info.project.name}-overview-open.png`, fullPage: true });
+  await page.reload();
+  await live(page);
+  for (const l of labels) await expect(header(page, l)).toHaveAttribute("aria-expanded", "true");
+  for (const l of ["Baseline", "Plan Check"]) await expect(header(page, l)).toHaveAttribute("aria-expanded", "false");
+
+  await page.getByRole("button", { name: "Customize" }).click();
+  await page.getByRole("button", { name: "Hide Recent activity" }).click();
+  await page.getByRole("button", { name: "Move Workload up" }).click();
+  await expect(page.getByRole("region", { name: "Recent activity" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Reset order and show all" }).click();
+  await expect(page.getByRole("region", { name: "Recent activity" })).toBeVisible();
+  await expect.poll(() => sectionOrder(page)).toEqual(["milestones", "workload", "budget", "baseline", "update", "check", "whatif", "activity"]);
 });
