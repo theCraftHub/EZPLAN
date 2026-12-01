@@ -29,8 +29,13 @@ whole company (999+ people) set without typing them one by one.
 - Wage amounts in the audit log (Auditors read it).
 
 ## Decisions
-- Owner: wages are managed by the Owner and a new company role **Finance Admin** only; Admins neither
-  see wages nor automatically see budgets (Dec 1).
+- Owner: individual wages are seen and set by **Finance Admins only**, not even the Owner (Dec 1).
+  The Owner can give the Finance Admin role (also to themselves; audited). Admins don't
+  automatically see budgets (Dec 1).
+- Wage-based cost reveals wages, so budget viewers who aren't Finance Admins see it only as plan and
+  phase totals, never per task or per person. Costs entered directly on tasks (quotes, receipts) are
+  shown per task to budget viewers as before. Per-plan rate overrides are wages: Finance Admins only.
+  Known limit: a total made of one person's hours can still be divided back to a rate.
 - Owner (earlier): Owners and Admins get the company strip first on Home (later project).
 - (call) New plans are restricted by default: managers, Owner, Admins, Finance Admins, plus anyone added.
 - (call) People without budget access cannot enter costs either (money is off-limits for them).
@@ -48,7 +53,7 @@ whole company (999+ people) set without typing them one by one.
   managers, Owner, Finance Admins). Changes are audited for company plans.
 
 **Finance Admin (company role)**
-- Sees and sets wages and department rates; always sees budgets of every plan in the company;
+- The only role that sees and sets wages, department rates and per-plan rate overrides; always sees budgets of every plan in the company;
   reads company plans (viewer on every company workspace, kept in sync like Admins as managers);
   has the admin console with People (wages column) and the money pages, not settings or seats.
 - Understood in CSV role columns as "Finance admin", "Finance", "Payroll".
@@ -73,7 +78,7 @@ whole company (999+ people) set without typing them one by one.
 - CSV: columns headed Wage, Hourly rate, Rate, Pay rate, Hourly wage (hourly), or Salary, Annual
   salary, Yearly salary (annual, converted). Shown per row in the preview, validated (0 to 100,000
   per hour); stored on the invite and applied when the person joins.
-- Console People: a Wage column for wage managers; bulk "Set hourly rate" for selected people with
+- Console People: a Wage column for Finance Admins only; bulk "Set hourly rate" for selected people with
   the usual preview, apply and 24-hour undo; a "Department rates" panel listing departments with
   their default rate.
 - Audit: "changed the hourly rate for 47 people", "set the Support department rate", never amounts.
