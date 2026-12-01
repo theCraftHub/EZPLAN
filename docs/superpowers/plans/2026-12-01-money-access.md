@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Money (costs, budgets, hourly rates) reaches only people allowed to see it, per plan; company wages are set in bulk (CSV, selected people, departments) by Owner, Admin and a new Finance Admin role.
+**Goal:** Money (costs, budgets, hourly rates) reaches only people allowed to see it, per plan; company wages are set in bulk (CSV, selected people, departments) by the Owner and a new Finance Admin role.
 
 **Architecture:** A per-plan budget-grant list plus one `canSeeBudget` check on the server; one redaction helper applied on every path that sends plan data (detail, live room per connection, history, export, shares, masters, reports, AI); company wages on `org_members` and `org_departments`, resolved into plan people as default rates.
 
@@ -11,10 +11,10 @@
 **Spec:** `docs/superpowers/specs/2026-12-01-money-access-design.md`
 
 ## Global Constraints
-- Budget viewers: plan managers; company Owner, Admin, Finance Admin of the plan's company; granted users; members of granted departments (company plans).
+- Budget viewers: the plan's own managers (its maker, people made manager of that plan; for personal workspaces the owner); company Owner and Finance Admin of the plan's company; granted users; members of granted departments (company plans). Company Admins are NOT automatic, even though they are synced as workspace managers.
 - New plans: no extra grants (restricted by default).
 - People without access never receive money from the server and cannot write it (403 with a plain message).
-- Wages: Owner, Admin, Finance Admin only, see and set. Hourly 0 to 100,000; annual salary converted with the company's standard week hours x 52, rounded to cents.
+- Wages: Owner and Finance Admin only, see and set (Admins excluded). Hourly 0 to 100,000; annual salary converted with the company's standard week hours x 52, rounded to cents.
 - Audit entries never contain wage or cost amounts.
 - Contract tests run on both hosts (register in `selfhost/test/api.test.ts` and `worker/test/api.test.ts`).
 - Never use em dashes in UI copy or docs prose; brand name only in `shared/src/brand.ts`.
@@ -34,10 +34,10 @@
 **Files:** `server/src/orgs.ts` (role, permissions, workspace sync), `shared/src/people.ts` (role words), a new `server/src/budgetAccess.ts` (grants, `canSeeBudget`, routes), `server/src/migrations.ts`, `server/src/app.ts` (register; `access()` exposes `budget: boolean`), tests `server/test/budgetAccess.contract.ts` (both hosts), `shared/test/people.test.ts`.
 
 **Interfaces:**
-- Produces: org role `"finance_admin"` (word "Finance admin"); `can.manageWages(r)` = owner | admin | finance_admin; Finance Admins are viewers on every company workspace (synced where Admins are synced as managers).
-- `canSeeBudget(db, planId, userId): Promise<boolean>`; `budgetGrants(db, planId)`; routes `GET /api/plans/:id/budget-access` → `{ canManage, grants: { users: {id,name}[], departments: string[] }, always: string[] }` and `PUT` same shape (managers who can see the budget, Owner, Admin, Finance Admin). Plan detail (`GET /api/plans/:id`) gains `canSeeBudget: boolean`.
+- Produces: org role `"finance_admin"` (word "Finance admin"); `can.manageWages(r)` = owner | finance_admin; Finance Admins are viewers on every company workspace (synced where Admins are synced as managers).
+- `canSeeBudget(db, planId, userId): Promise<boolean>`; `budgetGrants(db, planId)`; routes `GET /api/plans/:id/budget-access` → `{ canManage, grants: { users: {id,name}[], departments: string[] }, always: string[] }` and `PUT` same shape (the plan's own managers, Owner, Finance Admin). Plan detail (`GET /api/plans/:id`) gains `canSeeBudget: boolean`.
 
-- [ ] Contract test first: roles (owner/admin/finance_admin see; member/editor/helpdesk/auditor don't; grant a user → sees; grant a department → member of it sees; remove → doesn't); finance_admin can read a company plan; PUT refused for people who are not plan managers, Owner, Admin or Finance Admin; audit line for company plans has no amounts. Unit: "Finance admin", "Finance", "Payroll" parse to `finance_admin`.
+- [ ] Contract test first: roles (owner/finance_admin and the plan's maker see; admin (synced workspace manager) does not; member/editor/helpdesk/auditor don't; an admin granted on the plan does; grant a user → sees; grant a department → member of it sees; remove → doesn't); finance_admin can read a company plan; PUT refused for people who are not the plan's own managers, Owner or Finance Admin; audit line for company plans has no amounts. Unit: "Finance admin", "Finance", "Payroll" parse to `finance_admin`.
 - [ ] Implement; both hosts green; commit "Money: Finance Admin role and budget access".
 
 ### Task 2: Redaction everywhere

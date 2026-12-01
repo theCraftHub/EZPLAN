@@ -9,8 +9,9 @@ carry `cost:` and rates. The owner wants money visible only to people who need i
 whole company (999+ people) set without typing them one by one.
 
 ## Goals
-- Per plan, "Who can see the budget": always the plan's managers and the company's Owner, Admins
-  and Finance Admins; plus chosen people and whole departments.
+- Per plan, "Who can see the budget": always the plan's own managers (its maker, and people made
+  manager of that plan) and the company's Owner and Finance Admins; plus chosen people and whole
+  departments. Company Admins are not included automatically (owner, Dec 1).
 - Everyone else never receives money from the server, anywhere: costs, totals, forecasts, hourly
   rates, cost worked out from time logs. Screens hide every money control for them.
 - Company wages: one hourly rate per person on their company profile, department default rates,
@@ -28,7 +29,8 @@ whole company (999+ people) set without typing them one by one.
 - Wage amounts in the audit log (Auditors read it).
 
 ## Decisions
-- Owner: wages are managed by Owner, Admin and a new company role **Finance Admin**.
+- Owner: wages are managed by the Owner and a new company role **Finance Admin** only; Admins neither
+  see wages nor automatically see budgets (Dec 1).
 - Owner (earlier): Owners and Admins get the company strip first on Home (later project).
 - (call) New plans are restricted by default: managers, Owner, Admins, Finance Admins, plus anyone added.
 - (call) People without budget access cannot enter costs either (money is off-limits for them).
@@ -38,10 +40,12 @@ whole company (999+ people) set without typing them one by one.
 ## Design
 **Who can see the budget (plan level)**
 - Stored per plan as a list of grants: specific users, and department names (company plans only).
-- `canSeeBudget(plan, user)` = plan manager, or company Owner/Admin/Finance Admin of the plan's
-  company, or a granted user, or a member of a granted department.
-- Managed from the plan's Share page by anyone who can see the budget and manage the plan (managers,
-  Owner, Admins, Finance Admins). Changes are audited for company plans.
+- `canSeeBudget(plan, user)` = the plan's maker, or a person made manager of that plan (plan
+  membership), or, for a personal workspace, its owner; or the company's Owner or Finance Admin; or
+  a granted user; or a member of a granted department. Being a workspace manager only because of
+  the Admin company role does not count.
+- Managed from the plan's Share page by people who can see the budget and manage the plan (its own
+  managers, Owner, Finance Admins). Changes are audited for company plans.
 
 **Finance Admin (company role)**
 - Sees and sets wages and department rates; always sees budgets of every plan in the company;
