@@ -135,6 +135,8 @@ export interface PlanDetail {
   state: string;
   /** May archive or restore it (its maker or a workspace manager). */
   canArchive?: boolean;
+  /** Sees the plan's money (costs, totals, rates). */
+  canSeeBudget?: boolean;
   plan: Plan;
   people: People;
   workWeek: WorkWeek;
@@ -349,7 +351,7 @@ export const api = {
 };
 
 // ---------------------------------------------------------------- companies (step L)
-export type OrgRole = "owner" | "admin" | "dept_admin" | "helpdesk" | "auditor" | "member" | "guest";
+export type OrgRole = "owner" | "admin" | "finance_admin" | "dept_admin" | "helpdesk" | "auditor" | "member" | "guest";
 export type OnboardingStep = "company" | "domain" | "people" | "rules" | "first" | "live";
 export type RulePreset = "standard" | "strict" | "open";
 export interface OrgRules { preset: RulePreset; outsideInvites: "anyone" | "managers" | "admins"; exports: "everyone" | "admins"; guestDays: number | null }
@@ -363,7 +365,7 @@ export interface OrgDetail {
   rules: OrgRules; onboarding: Onboarding;
   domains: { domain: string; record: string; verified: boolean; verifiedAt: number | null }[];
   stats: { active: number; invited: number; expired: number; deactivated: number; activeThisWeek: number; admins: number; reclaimable: number; departments: { name: string | null; people: number }[] };
-  can: { settings: boolean; seats: boolean; people: boolean; support: boolean; audit: boolean };
+  can: { settings: boolean; seats: boolean; people: boolean; support: boolean; audit: boolean; wages?: boolean };
 }
 export interface OrgPerson {
   id: string; kind: "person" | "invite"; name: string; email: string; role: OrgRole;

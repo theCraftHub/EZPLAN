@@ -13,9 +13,9 @@ import { notify } from "./notify";
 import { hmacHex, serverKey } from "./security";
 import { peopleOf, reclaimable } from "./orgPeople";
 
-export const ORG_ROLES = ["owner", "admin", "dept_admin", "helpdesk", "auditor", "member", "guest"] as const;
+export const ORG_ROLES = ["owner", "admin", "finance_admin", "dept_admin", "helpdesk", "auditor", "member", "guest"] as const;
 export type OrgRole = (typeof ORG_ROLES)[number];
-export const ORG_ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
+export const ORG_ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", finance_admin: "Finance admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
 
 /** What each role may do in the console. */
 export const can = {
@@ -25,6 +25,10 @@ export const can = {
   /** Helpdesk: see people, resend invites, sign people out. */
   supportPeople: (r: OrgRole | null) => r === "owner" || r === "admin" || r === "dept_admin" || r === "helpdesk",
   readAudit: (r: OrgRole | null) => r === "owner" || r === "admin" || r === "auditor",
+  /** Individual wages and department rates: Finance Admins only (an Owner can make anyone one). */
+  manageWages: (r: OrgRole | null) => r === "finance_admin",
+  /** Always see every company plan's budget (Admins don't, unless added to a plan). */
+  seeAllBudgets: (r: OrgRole | null) => r === "owner" || r === "finance_admin",
   /** Anyone who may open the console at all. */
   console: (r: OrgRole | null) => !!r && r !== "member" && r !== "guest",
 };
@@ -116,17 +120,18 @@ export async function auditBreak(db: Db, orgId: string): Promise<number | null> 
 
 /**
  * Keeps someone's workspace membership in line with their org role: Owners and Admins manage every
- * workspace of the org; Department admins manage theirs; Members edit theirs; Helpdesk, Auditors
- * and Guests get no workspace (Guests only reach the plans they're invited to). Deactivated people
- * lose all of it, and any plan-only access inside the org.
+ * workspace of the org; Finance Admins read every one; Department admins manage theirs; Members
+ * edit theirs; Helpdesk, Auditors and Guests get no workspace (Guests only reach the plans they're
+ * invited to). Deactivated people lose all of it, and any plan-only access inside the org.
  */
 export async function syncAccess(db: Db, orgId: string, userId: string): Promise<void> {
   const m = await db.first<{ role: OrgRole; status: string; workspaces: string }>(`SELECT role, status, workspaces FROM org_members WHERE org_id = ? AND user_id = ?`, [orgId, userId]);
   const all = (await db.all<{ id: string }>(`SELECT id FROM workspaces WHERE org_id = ?`, [orgId])).map((r) => r.id);
   const mine = m ? (JSON.parse(m.workspaces) as string[]).filter((w) => all.includes(w)) : [];
-  const want = new Map<string, "manager" | "editor">();
+  const want = new Map<string, "manager" | "editor" | "viewer">();
   if (m && m.status === "active") {
     if (m.role === "owner" || m.role === "admin") for (const w of all) want.set(w, "manager");
+    else if (m.role === "finance_admin") for (const w of all) want.set(w, "viewer");
     else if (m.role === "dept_admin") for (const w of mine) want.set(w, "manager");
     else if (m.role === "member") for (const w of mine) want.set(w, "editor");
   }
@@ -298,7 +303,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
       seats: { total: Number(x.org.seats), taken: await seatsTaken(db, x.org.id, now) },
       workspaces, rules: rulesOf(x.org.settings), onboarding: onboardingOf(x.org), stats: await orgStats(db, x.org.id, now),
       domains: domains.map((r) => ({ domain: r.domain, record: `${BRAND.name.toLowerCase()}-verify=${r.token}`, verified: !!r.verified_at, verifiedAt: r.verified_at === null ? null : Number(r.verified_at) })),
-      can: { settings: can.manageSettings(x.role), seats: can.manageSeats(x.role), people: can.managePeople(x.role), support: can.supportPeople(x.role), audit: can.readAudit(x.role) },
+      can: { settings: can.manageSettings(x.role), seats: can.manageSeats(x.role), people: can.managePeople(x.role), support: can.supportPeople(x.role), audit: can.readAudit(x.role), wages: can.manageWages(x.role) },
     });
   });
 

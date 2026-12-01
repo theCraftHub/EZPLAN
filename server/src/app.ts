@@ -55,6 +55,7 @@ import { registerPublicShareRoute, registerShareRoutes } from "./shares";
 import { runJobs, type JobDeps, type JobFilter } from "./jobs";
 import { busyByName, registerCalendarRoutes, registerPublicCalendarRoute } from "./calendars";
 import { registerTimeRoutes } from "./timeLogs";
+import { canSeeBudget, registerBudgetAccessRoutes } from "./budgetAccess";
 import { mailSettings, sendEmail } from "./mail";
 import { registerCollabRoutes } from "./comments";
 import { notify, registerNotificationRoutes, unreadCount, userForName } from "./notify";
@@ -244,7 +245,9 @@ export function createApp(ports: Ports) {
     const ownRole = strongest<Role>(row.ws_role, row.plan_role)!;
     // An archived plan is read-only for everyone until it's restored.
     const archived = row.state === "archived";
-    return { ...row, role: archived ? ("viewer" as Role) : ownRole, ownRole, archived, canShare: !archived && (row.ws_role === "manager" || row.ws_role === "editor") };
+    // Whether they see the plan's money (costs, totals, rates); see budgetAccess.ts.
+    const budget = await canSeeBudget(db, planId, userId);
+    return { ...row, role: archived ? ("viewer" as Role) : ownRole, ownRole, archived, budget, canShare: !archived && (row.ws_role === "manager" || row.ws_role === "editor") };
   }
   // Someone else's plan answers exactly like a missing one, so IDs can't be probed.
   const notFound = { error: "This plan doesn't exist or you don't have access to it." };
@@ -286,6 +289,7 @@ export function createApp(ports: Ports) {
   const jobDeps: JobDeps = { db, clock, http: ports.http, email: orgEmail, plan: (planId, today) => planWithSchedule(planId, today) };
   registerCalendarRoutes(app, calendarDeps);
   registerTimeRoutes(app, { db, clock, notFound, access });
+  registerBudgetAccessRoutes(app, { db, clock, notFound, access });
   const runScheduled = async (at?: number, only?: JobFilter) => { await ensureReady(); return runJobs(jobDeps, at ?? clock.now(), only); };
   // Tests only: run the jobs now, as if at a given time.
   if (ports.testAuth) app.post("/api/test/run-jobs", async (c) => { const b = await c.req.json<{ at?: number }>().catch(() => ({}) as { at?: number }); return c.json(await runScheduled(typeof b.at === "number" ? b.at : undefined)); });
@@ -635,6 +639,7 @@ export function createApp(ports: Ports) {
       role: a.role,
       state: a.state,
       canArchive: a.ws_role === "manager" || a.created_by === user.id,
+      canSeeBudget: a.budget,
       plan: room.plan,
       people,
       workWeek,

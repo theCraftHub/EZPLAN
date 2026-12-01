@@ -332,7 +332,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const id = crypto.randomUUID();
     const now = clock.now();
     await db.run(`INSERT INTO workspaces (id, name, work_week, created_at, org_id) VALUES (?, ?, ?, ?, ?)`, [id, name, work, now, x.org.id]);
-    for (const m of await db.all<{ user_id: string }>(`SELECT user_id FROM org_members WHERE org_id = ? AND role IN ('owner', 'admin') AND status = 'active'`, [x.org.id])) await syncAccess(db, x.org.id, m.user_id);
+    for (const m of await db.all<{ user_id: string }>(`SELECT user_id FROM org_members WHERE org_id = ? AND role IN ('owner', 'admin', 'finance_admin') AND status = 'active'`, [x.org.id])) await syncAccess(db, x.org.id, m.user_id);
     await audit(db, now, x.org.id, who(user), "workspace.added", name);
     return c.json({ id, name }, 201);
   });

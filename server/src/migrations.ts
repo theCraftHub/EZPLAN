@@ -265,6 +265,20 @@ export const MIGRATIONS: Migration[] = [
       `CREATE INDEX baselines_plan ON baselines(plan_id, created_at)`,
     ],
   },
+  {
+    id: 26,
+    name: "money access: the Finance Admin company role, and who else may see each plan's budget",
+    statements: [
+      // SQLite can't change a CHECK constraint in place: rebuild org_members with the new role, keeping every row.
+      `CREATE TABLE org_members_new (org_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'finance_admin', 'dept_admin', 'helpdesk', 'auditor', 'member', 'guest')), status TEXT NOT NULL CHECK (status IN ('active', 'deactivated')), department TEXT, workspaces TEXT NOT NULL, source TEXT NOT NULL, joined_at INTEGER NOT NULL, last_active_at INTEGER, deactivated_at INTEGER, PRIMARY KEY (org_id, user_id))`,
+      `INSERT INTO org_members_new (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at) SELECT org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at FROM org_members`,
+      `DROP TABLE org_members`,
+      `ALTER TABLE org_members_new RENAME TO org_members`,
+      `CREATE INDEX org_members_user ON org_members(user_id)`,
+      // kind 'user': value is a user id; kind 'department': a department name (company plans only).
+      `CREATE TABLE budget_grants (plan_id TEXT NOT NULL REFERENCES plans(id), kind TEXT NOT NULL CHECK (kind IN ('user', 'department')), value TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (plan_id, kind, value))`,
+    ],
+  },
 ];
 
 /** Applies any migrations not yet applied. Safe to call on every start-up. */

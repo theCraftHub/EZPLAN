@@ -10,8 +10,8 @@ import { api, ApiError, type OrgDetail, type OrgInviteCheck, type OrgInviteReque
 import { plural } from "../lib/format";
 import { Button, Notice } from "./kit";
 
-export const ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
-const GRANTABLE: OrgRole[] = ["member", "admin", "dept_admin", "helpdesk", "auditor", "guest"];
+export const ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", finance_admin: "Finance admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
+const GRANTABLE: OrgRole[] = ["member", "admin", "finance_admin", "dept_admin", "helpdesk", "auditor", "guest"];
 const COLUMN_WORD: Record<string, string> = { email: "Email", name: "Name", first: "First name", last: "Last name", department: "Department", role: "Role", workspace: "Workspace" };
 const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal";
 

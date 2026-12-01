@@ -44,6 +44,7 @@ const SYNONYMS: Record<PeopleColumn, string[]> = {
 const ROLE_WORDS: Record<string, string> = {
   owner: "owner",
   admin: "admin", administrator: "admin",
+  "finance admin": "finance_admin", finance: "finance_admin", payroll: "finance_admin",
   "department admin": "dept_admin", "dept admin": "dept_admin", manager: "dept_admin", "team admin": "dept_admin",
   helpdesk: "helpdesk", "help desk": "helpdesk", support: "helpdesk",
   auditor: "auditor",

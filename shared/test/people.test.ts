@@ -39,6 +39,7 @@ describe("parsePeople", () => {
   it("understands role words", () => {
     expect(roleFromText(" Department  Admin ")).toBe("dept_admin");
     expect(roleFromText("Editor")).toBe("member");
+    for (const w of ["Finance admin", "finance", " PAYROLL "]) expect(roleFromText(w)).toBe("finance_admin");
     expect(roleFromText("contractor")).toBe("guest");
     expect(roleFromText("boss")).toBeNull();
   });
