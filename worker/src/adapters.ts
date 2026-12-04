@@ -3,7 +3,7 @@
  * Durable Objects running the same room code as the self-hosted server.
  */
 import type { ApplyResult, Blobs, Db, LiveRole, RoomHost, SqlValue } from "@rakuplan/server";
-import type { Actor, OpEnvelope, ServerMessage } from "@rakuplan/shared";
+import type { Actor, MoneyLevel, OpEnvelope, ServerMessage } from "@rakuplan/shared";
 
 export class D1Db implements Db {
   constructor(private readonly d1: D1Database) {}
@@ -70,6 +70,8 @@ export interface LiveTicket {
   planId: string;
   actor: Actor;
   role: LiveRole;
+  /** How much money the connection may receive (worked out when it opened). */
+  money: MoneyLevel;
 }
 
 /** Sends edits and live connections to the plan's Durable Object (one object per plan, worldwide). */
@@ -95,8 +97,8 @@ export class DurableRoomHost implements RoomHost {
     await this.stub(planId).fetch("https://room/kick", { method: "POST", body: JSON.stringify({ planId, userId }) });
   }
 
-  async connect(request: Request, planId: string, actor: Actor, role: LiveRole): Promise<Response> {
-    const headers = new Headers({ upgrade: "websocket", "x-live": JSON.stringify({ planId, actor, role } satisfies LiveTicket) });
+  async connect(request: Request, planId: string, actor: Actor, role: LiveRole, money: MoneyLevel): Promise<Response> {
+    const headers = new Headers({ upgrade: "websocket", "x-live": JSON.stringify({ planId, actor, role, money } satisfies LiveTicket) });
     return this.stub(planId).fetch("https://room/live", { headers });
   }
 }

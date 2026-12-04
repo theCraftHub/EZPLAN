@@ -37,6 +37,7 @@ import { baselinesContract } from "../../server/test/baselines.contract";
 import { budgetAccessContract } from "../../server/test/budgetAccess.contract";
 import { permissionsContract } from "../../server/test/permissions.contract";
 import { planRequestsContract } from "../../server/test/planRequests.contract";
+import { redactionContract } from "../../server/test/redaction.contract";
 import { signInContract } from "../../server/test/signin.contract";
 
 let bundled: Promise<string> | null = null;
@@ -141,3 +142,4 @@ baselinesContract("cloud (Workers + D1 + Durable Objects)", factory);
 budgetAccessContract("cloud (Workers + D1 + Durable Objects)", factory);
 permissionsContract("cloud (Workers + D1 + Durable Objects)", factory);
 planRequestsContract("cloud (Workers + D1 + Durable Objects)", factory);
+redactionContract("cloud (Workers + D1 + Durable Objects)", factory);

@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, Trash2 } from "lucide-react";
-import { budgetOf, money, type Op, type PersonAvailability, type Plan, type Task, type WorkWeek } from "@rakuplan/shared";
+import { budgetOf, money, ratesOf, type Op, type PersonAvailability, type Plan, type Task, type WageTotals, type WorkWeek } from "@rakuplan/shared";
 import { api, ApiError, type TimeLog } from "../../lib/api";
 import { shortDate } from "../../lib/format";
 import { Button, Notice } from "../../ui/kit";
@@ -22,14 +22,15 @@ export function useTime(planId: string) {
   return { data, reload: () => { dispatchEvent(new Event("time-logged")); } };
 }
 
-const ratesOf = (people: Record<string, PersonAvailability>) => Object.fromEntries(Object.entries(people).filter(([, a]) => a.rate !== undefined).map(([n, a]) => [n, a.rate!]));
-
 export type PlanBudget = ReturnType<typeof budgetOf>;
 
-/** The plan's budget with time logged so far (costs, rates and time entries). */
-export function usePlanBudget(plan: Plan, planId: string, people: Record<string, PersonAvailability>, workWeek: WorkWeek): PlanBudget {
+/**
+ * The plan's budget with time logged so far (costs, rates and time entries). `wageTotals`: for budget
+ * viewers without wages, the rate-based part as the server worked it out (they get no rates).
+ */
+export function usePlanBudget(plan: Plan, planId: string, people: Record<string, PersonAvailability>, workWeek: WorkWeek, wageTotals?: WageTotals | null): PlanBudget {
   const { data } = useTime(planId);
-  return useMemo(() => budgetOf(plan, { rates: ratesOf(people), time: data?.entries ?? [], workWeek }), [plan, people, workWeek, data]);
+  return useMemo(() => budgetOf(plan, { rates: ratesOf(people), time: data?.entries ?? [], workWeek, wageTotals }), [plan, people, workWeek, data, wageTotals]);
 }
 
 /** True once the plan has anything to put in a budget: a cost, an hourly rate that prices work, or time logged. */

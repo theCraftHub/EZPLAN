@@ -29,6 +29,13 @@ import {
   type Actor,
   type OpEnvelope,
   type WorkWeek,
+  peopleFor,
+  peopleWithoutRates,
+  planFor,
+  ratesOf,
+  touchesMoney,
+  wageTotalsOf,
+  withCurrentCosts,
 } from "@rakuplan/shared";
 import { userFromTestHeader } from "./auth";
 import { migrate } from "./migrations";
@@ -57,7 +64,8 @@ import { registerPublicShareRoute, registerShareRoutes } from "./shares";
 import { runJobs, type JobDeps, type JobFilter } from "./jobs";
 import { busyByName, registerCalendarRoutes, registerPublicCalendarRoute } from "./calendars";
 import { registerTimeRoutes } from "./timeLogs";
-import { canSeeBudget, registerBudgetAccessRoutes } from "./budgetAccess";
+import { moneyLevel, registerBudgetAccessRoutes } from "./budgetAccess";
+import { NO_MONEY_WRITE } from "./live";
 import { mailSettings, sendEmail } from "./mail";
 import { registerCollabRoutes } from "./comments";
 import { notify, registerNotificationRoutes, unreadCount, userForName } from "./notify";
@@ -262,6 +270,7 @@ export function createApp(ports: Ports) {
     access,
     loadRoom: (planId: string) => loadRoom(db, planId),
     loadPeople: (planId: string) => loadPeople(planId),
+    moneyLevel: (planId: string, userId: string) => moneyLevel(db, planId, userId),
     workWeekOf: async (wsId: string) => parseWorkWeek((await db.first<{ work_week: string }>(`SELECT work_week FROM workspaces WHERE id = ?`, [wsId]))?.work_week ?? "{}"),
   };
   const ai = aiService(aiDeps);
@@ -270,10 +279,10 @@ export function createApp(ports: Ports) {
   registerSafetyRoutes(app, { db, clock, config });
   registerNotificationRoutes(app, { db, clock });
   registerSupportRoutes(app, { db, clock, config, access, ...(ports.mail ? { mail: ports.mail } : {}) });
-  registerStatusUpdateRoutes(app, { db, clock, access, notFound });
+  registerStatusUpdateRoutes(app, { db, clock, access, notFound, moneyLevel: aiDeps.moneyLevel });
   registerPrefRoutes(app, { db, clock });
   registerRaidRoutes(app, { db, clock, access, notFound });
-  registerMasterRoutes(app, { db, clock, access, notFound, workWeekOf: aiDeps.workWeekOf });
+  registerMasterRoutes(app, { db, clock, access, notFound, workWeekOf: aiDeps.workWeekOf, moneyLevel: aiDeps.moneyLevel });
   // Company emails (invites, reminders) go through the outbox like every email (sent once a mailer is set up).
   const orgEmail = async (to: string, subject: string, text: string) => {
     const settings = mailSettings(config, BRAND.name);
@@ -289,7 +298,7 @@ export function createApp(ports: Ports) {
   const jobDeps: JobDeps = { db, clock, http: ports.http, email: orgEmail, plan: (planId, today) => planWithSchedule(planId, today) };
   registerCalendarRoutes(app, calendarDeps);
   registerTimeRoutes(app, { db, clock, notFound, access });
-  registerBudgetAccessRoutes(app, { db, clock, notFound, access });
+  registerBudgetAccessRoutes(app, { db, clock, notFound, access, reconnectAll: (planId) => reconnectAll(planId) });
   registerPermissionRoutes(app, { db, clock, notFound });
   const runScheduled = async (at?: number, only?: JobFilter) => { await ensureReady(); return runJobs(jobDeps, at ?? clock.now(), only); };
   // Tests only: run the jobs now, as if at a given time.
@@ -359,6 +368,17 @@ export function createApp(ports: Ports) {
     const ws = await db.first<{ work_week: string }>(`SELECT w.work_week FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`, [planId]);
     const schedule = await scheduleOf(db, planId, room.plan, { workWeek: parseWorkWeek(ws?.work_week ?? "{}"), today, people: await loadPeople(planId) }, levelPlan);
     return { plan: room.plan, schedule };
+  }
+
+  /** Time logged on a plan, for budgets (hours by task). */
+  async function timeEntries(planId: string) {
+    return (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [planId])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
+  }
+
+  /** Ends everyone's live connections to a plan; they reconnect with their access as it is now. */
+  async function reconnectAll(planId: string) {
+    const people = await db.all<{ user_id: string }>(`SELECT m.user_id FROM plans p JOIN members m ON m.workspace_id = p.workspace_id WHERE p.id = ? UNION SELECT user_id FROM plan_members WHERE plan_id = ?`, [planId, planId]);
+    for (const p of people) await rooms.kick(planId, p.user_id);
   }
 
   async function loadPeople(planId: string): Promise<Record<string, PersonAvailability>> {
@@ -444,6 +464,8 @@ export function createApp(ports: Ports) {
 
   /** Saves a checked plan with `user` as its maker (held for review when moderation says so). */
   async function savePlan(user: User, r: CheckedImport) {
+    // Hourly rates are wages: in a company workspace only `finance.wages` holders set them.
+    if (r.workspace.org_id && !hasPermission(await permissionsOf(db, r.workspace.org_id, user.id), "finance.wages")) r = { ...r, people: peopleWithoutRates(r.people) };
     const id = crypto.randomUUID();
     const now = clock.now();
     const plan = { ...r.plan, id };
@@ -548,6 +570,15 @@ export function createApp(ports: Ports) {
     if (!canEdit(a.role)) return c.json({ error: "You can view this plan but not change it." }, 403);
     const availability = parseAvailability(await c.req.json().catch(() => null));
     if (!availability || !name || name.length > 80) return c.json({ error: "This availability isn't valid. Hours a week must be 1 to 60." }, 400);
+    // Hourly rates are wages: on company plans `finance.wages` (with budget access), on personal plans budget access.
+    const level = await moneyLevel(db, id, user.id, a);
+    if (level !== "wages") {
+      if (availability.rate !== undefined) return c.json({ error: a.org_id ? "Only people who can see wages can set hourly rates." : "Only people who can see this plan's budget can set hourly rates." }, 403);
+      // They never received the rate, so saving their changes keeps it.
+      const was = await db.first<{ availability: string }>(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = ?`, [id, name.toLowerCase()]);
+      const rate = was ? (JSON.parse(was.availability) as PersonAvailability).rate : undefined;
+      if (rate !== undefined) availability.rate = rate;
+    }
     const count = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM plan_people WHERE plan_id = ? AND name_key != ?`, [id, name.toLowerCase()]);
     if (Number(count?.n ?? 0) >= MAX_PLAN_PEOPLE) return c.json({ error: `A plan can list up to ${MAX_PLAN_PEOPLE} people.` }, 400);
     await db.run(
@@ -557,7 +588,7 @@ export function createApp(ports: Ports) {
     );
     // Everyone with the plan open sees the new dates at once.
     await rooms.notify(id, { t: "people", people: await loadPeople(id) });
-    return c.json({ name, availability });
+    return c.json({ name, availability: peopleFor({ [name]: availability }, level)[name] });
   });
 
   // The workspace's standard work week ("Full time"). Managers only. With dryRun, nothing is saved
@@ -688,17 +719,22 @@ export function createApp(ports: Ports) {
     const people = await loadPeople(id);
     const schedule = await scheduleOf(db, id, room.plan, { workWeek, today, people }, levelPlan);
     const check = checkPlan(room.plan, { schedule, workWeek, today, people, level: true });
+    // Money by access (shared/src/redact.ts): without budget access none; without wages no rates, and
+    // wage-based cost only as plan and phase totals.
+    const money = await moneyLevel(db, id, user.id, a);
+    const wageTotals = money === "budget" ? wageTotalsOf(room.plan, { rates: ratesOf(people), time: await timeEntries(id), workWeek }) : null;
     return c.json({
-      master: await masterContext(db, id, user.id, access),
+      master: await masterContext(db, id, user.id, access, (planId) => moneyLevel(db, planId, user.id)),
       id,
       version: room.seq,
       role: a.role,
       state: a.state,
       canArchive: a.ws_role === "manager" || a.created_by === user.id,
       // Whether they see the plan's money (costs, totals, rates); see budgetAccess.ts.
-      canSeeBudget: await canSeeBudget(db, id, user.id, a),
-      plan: room.plan,
-      people,
+      canSeeBudget: money !== "none",
+      plan: planFor(room.plan, money),
+      people: peopleFor(people, money),
+      ...(money === "budget" ? { wageTotals } : {}),
       workWeek,
       // The app recomputes dates as edits arrive; it uses the server's day, not the device's clock.
       today,
@@ -726,6 +762,7 @@ export function createApp(ports: Ports) {
     if (op?.kind === "approve" ? a.role === "viewer" : !canEdit(a.role)) return c.json({ error: "You can view this plan but not change it." }, 403);
     const idOk = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 64;
     if (!body || !op || !idOk(body.opId) || !idOk(body.clientId)) return c.json({ error: "This edit isn't valid. Send { opId, clientId, op } with a supported change." }, 400);
+    if (touchesMoney(op) && (await moneyLevel(db, id, user.id, a)) === "none") return c.json({ error: NO_MONEY_WRITE }, 403);
     const envelope: OpEnvelope = { opId: body.opId, clientId: body.clientId, op };
     // "Done by" always comes from the signed-in person, never from the request.
     const actor: Actor = { userId: user.id, name: user.name, ...(a.role === "manager" ? { approveAny: true } : {}) };
@@ -759,30 +796,35 @@ export function createApp(ports: Ports) {
     const ops = raw.map(parseOp);
     const bad = ops.findIndex((op) => !op);
     if (bad >= 0) return c.json({ error: `Change ${bad + 1} isn't a valid edit.` }, 400);
+    // Someone without budget access never changes costs: any cost change in the update is left out.
+    const noMoney = ops.some((op) => touchesMoney(op!)) && (await moneyLevel(db, id, user.id, a)) === "none";
+    const kept = noMoney ? ops.filter((op) => !touchesMoney(op!)) : ops;
     const saved = await saveVersion(id, "Before an update from an AI assistant", user.id);
     const batch = crypto.randomUUID().slice(0, 8);
-    let version = 0;
-    for (const [i, op] of ops.entries()) {
+    let version = (await loadRoom(db, id))?.seq ?? 0;
+    for (const [i, op] of kept.entries()) {
       const r = await rooms.apply(id, { opId: `update-${batch}-${i}`, clientId: "update", op: op! }, { userId: user.id, name: user.name });
       if (r.status === "missing") return c.json(notFound, 404);
     if (r.status === "denied") return c.json({ error: r.error }, 403);
       version = r.version;
     }
-    await recordActivity(db, id, user, { kind: "update", summary: `${user.name} applied ${ops.length === 1 ? "1 change" : `${ops.length} changes`} from an AI assistant` }, clock.now());
-    return c.json({ version, applied: ops.length, savedVersion: saved });
+    await recordActivity(db, id, user, { kind: "update", summary: `${user.name} applied ${kept.length === 1 ? "1 change" : `${kept.length} changes`} from an AI assistant` }, clock.now());
+    return c.json({ version, applied: kept.length, ...(kept.length < ops.length ? { skipped: ops.length - kept.length } : {}), savedVersion: saved });
   });
 
   app.get("/api/plans/:id/versions", async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
-    if (!(await access(id, user.id))) return c.json(notFound, 404);
+    const a = await access(id, user.id);
+    if (!a) return c.json(notFound, 404);
+    const money = await moneyLevel(db, id, user.id, a);
     const rows = await db.all<{ version: number; reason: string; snapshot: string; created_at: number; name: string | null }>(
       `SELECT v.version, v.reason, v.snapshot, v.created_at, u.name FROM plan_versions v LEFT JOIN users u ON u.id = v.created_by WHERE v.plan_id = ? ORDER BY v.version DESC LIMIT 100`,
       [id],
     );
     return c.json({
       versions: rows.map((r) => {
-        const plan = JSON.parse(r.snapshot) as { title: string; phases: { tasks: { status: string; milestone: boolean }[] }[] };
+        const plan = planFor(JSON.parse(r.snapshot) as Plan, money);
         const tasks = plan.phases.flatMap((p) => p.tasks).filter((t) => !t.milestone);
         return { version: Number(r.version), reason: r.reason, createdAt: Number(r.created_at), by: r.name ?? "Someone", title: plan.title, tasks: tasks.length, done: tasks.filter((t) => t.status === "done").length, plan };
       }),
@@ -800,7 +842,13 @@ export function createApp(ports: Ports) {
     const row = await db.first<{ snapshot: string }>(`SELECT snapshot FROM plan_versions WHERE plan_id = ? AND version = ?`, [id, Number.isInteger(v) ? v : -1]);
     if (!row) return c.json({ error: "That version doesn't exist." }, 404);
     const saved = await saveVersion(id, `Before restoring version ${v}`, user.id);
-    const plan = { ...(JSON.parse(row.snapshot) as Plan), id };
+    let plan: Plan = { ...(JSON.parse(row.snapshot) as Plan), id };
+    // A restore by someone without budget access brings back everything except costs, which keep
+    // their current values (they never saw them, so they can't mean to change them).
+    if ((await moneyLevel(db, id, user.id, a)) === "none") {
+      const now = await loadRoom(db, id);
+      if (now) plan = withCurrentCosts(plan, [...allTasksOf(now.plan), ...Object.values(now.trash).map((x) => x.task)]);
+    }
     const r = await rooms.apply(id, { opId: `restore-${crypto.randomUUID().slice(0, 8)}`, clientId: "restore", op: { kind: "replacePlan", plan } }, { userId: user.id, name: user.name });
     if (r.status === "missing") return c.json(notFound, 404);
     if (r.status === "denied") return c.json({ error: r.error }, 403);
@@ -1062,7 +1110,7 @@ export function createApp(ports: Ports) {
     const id = c.req.param("id");
     const a = await access(id, user.id);
     if (!a) return c.json(notFound, 404);
-    return rooms.connect(c.req.raw, id, { userId: user.id, name: user.name, ...(a.role === "manager" ? { approveAny: true } : {}) }, a.role);
+    return rooms.connect(c.req.raw, id, { userId: user.id, name: user.name, ...(a.role === "manager" ? { approveAny: true } : {}) }, a.role, await moneyLevel(db, id, user.id, a));
   });
 
   app.get("/api/plans/:id/export", async (c) => {
@@ -1082,7 +1130,7 @@ export function createApp(ports: Ports) {
       if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll", here)) return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
       await audit(db, clock.now(), company.orgId, { id: user.id, name: user.name }, "plan.exported", room.plan.title, { planId: id });
     }
-    const text = exportPlan(room.plan, { hoursPerDay: hoursPerDay(parseWorkWeek(a.work_week)) });
+    const text = exportPlan(planFor(room.plan, await moneyLevel(db, id, user.id, a)), { hoursPerDay: hoursPerDay(parseWorkWeek(a.work_week)) });
     const name = (room.plan.title.replace(/[^\w .-]+/g, "").trim() || "plan").slice(0, 80);
     return c.body(text, 200, {
       "content-type": "text/markdown; charset=utf-8",

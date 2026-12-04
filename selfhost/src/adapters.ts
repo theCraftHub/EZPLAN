@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { LiveRoom, PlanRoomCore, type ApplyResult, type Blobs, type Clock, type Db, type LiveRole, type Peer, type RoomHost, type SqlValue } from "@rakuplan/server";
 import type { WebSocket } from "ws";
-import type { Actor, OpEnvelope, ServerMessage } from "@rakuplan/shared";
+import type { Actor, MoneyLevel, OpEnvelope, ServerMessage } from "@rakuplan/shared";
 
 export class NodeSqliteDb implements Db {
   readonly raw: DatabaseSync;
@@ -113,7 +113,7 @@ export const INTERNAL_UPGRADE_HEADER = "x-internal-upgrade";
  */
 export class MemoryRoomHost implements RoomHost {
   private readonly rooms = new Map<string, { live: LiveRoom; peers: Set<NodePeer> }>();
-  private readonly tickets = new Map<string, { planId: string; actor: Actor; role: LiveRole; expires: number }>();
+  private readonly tickets = new Map<string, { planId: string; actor: Actor; role: LiveRole; money: MoneyLevel; expires: number }>();
   /** Per-process secret: only our own upgrade handler can turn a request into a live connection. */
   readonly upgradeSecret = crypto.randomUUID();
 
@@ -136,10 +136,10 @@ export class MemoryRoomHost implements RoomHost {
     return this.room(planId).live.applyFromApi(envelope, actor);
   }
 
-  async connect(request: Request, planId: string, actor: Actor, role: LiveRole): Promise<Response> {
+  async connect(request: Request, planId: string, actor: Actor, role: LiveRole, money: MoneyLevel): Promise<Response> {
     if (request.headers.get(INTERNAL_UPGRADE_HEADER) !== this.upgradeSecret) return Response.json({ error: "Connect with a WebSocket." }, { status: 426 });
     const ticket = crypto.randomUUID();
-    this.tickets.set(ticket, { planId, actor, role, expires: Date.now() + 30_000 });
+    this.tickets.set(ticket, { planId, actor, role, money, expires: Date.now() + 30_000 });
     return new Response(null, { status: 200, headers: { "x-live-ticket": ticket } });
   }
 
@@ -152,7 +152,7 @@ export class MemoryRoomHost implements RoomHost {
       return;
     }
     const r = this.room(t.planId);
-    const peer: NodePeer = { actor: t.actor, role: t.role, socket, send: (m) => socket.send(m), close: (code, reason) => socket.close(code, reason) };
+    const peer: NodePeer = { actor: t.actor, role: t.role, money: t.money, socket, send: (m) => socket.send(m), close: (code, reason) => socket.close(code, reason) };
     r.peers.add(peer);
     socket.on("message", (data, isBinary) => {
       void r.live.message(peer, isBinary ? new ArrayBuffer(0) : data.toString());

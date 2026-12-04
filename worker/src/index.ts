@@ -95,7 +95,8 @@ export class PlanRoom implements DurableObject {
 
   private peer(ws: WebSocket): Peer {
     const t = ws.deserializeAttachment() as LiveTicket;
-    return { actor: t.actor, role: t.role, send: (m) => ws.send(m), close: (code, reason) => ws.close(code, reason) };
+    // Sockets opened before money levels existed have none: they get no money until they reconnect.
+    return { actor: t.actor, role: t.role, money: t.money ?? "none", send: (m) => ws.send(m), close: (code, reason) => ws.close(code, reason) };
   }
 
   async fetch(request: Request): Promise<Response> {

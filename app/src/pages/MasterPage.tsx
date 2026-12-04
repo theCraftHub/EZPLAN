@@ -400,7 +400,7 @@ function RollUp({ data, calc }: Shared) {
   const overdue = calc.parts.flatMap((p) => allTasks(p.plan).filter((t) => calc.base.task(p.key, t.id)?.overdue && t.status !== "done" && t.status !== "skipped").map((t) => `${p.title === masterPart.title ? "Whole building" : p.title}: ${t.title}`));
   // Money (step N4): costs set on tasks, and rates times estimates. Totals only when every plan uses one currency.
   const rates = Object.fromEntries(Object.entries(data.people).filter(([, a]) => a.rate !== undefined).map(([n, a]) => [n, a.rate!]));
-  const money_ = calc.parts.map((p) => ({ title: p.title === masterPart.title ? "Whole building" : p.title, b: budgetOf(p.plan, { rates, workWeek: data.workWeek }) })).filter((x) => x.b.hasMoney);
+  const money_ = calc.parts.map((p) => ({ title: p.title === masterPart.title ? "Whole building" : p.title, b: budgetOf(p.plan, { rates, workWeek: data.workWeek, wageTotals: data.parts.find((x) => x.key === p.key)?.wageTotals }) })).filter((x) => x.b.hasMoney);
   const currencies = [...new Set(money_.map((x) => x.b.currency))];
   const budgetLines = !money_.length ? [] : currencies.length === 1
     ? ["", "Budget:", `- Total: ${money(money_.reduce((n, x) => n + x.b.planned, 0), currencies[0])} planned, ${money(money_.reduce((n, x) => n + x.b.actual, 0), currencies[0])} spent, forecast ${money(money_.reduce((n, x) => n + x.b.forecast, 0), currencies[0])}`, ...money_.map((x) => `- ${x.title}: ${money(x.b.actual, x.b.currency)} of ${money(x.b.planned, x.b.currency)}${x.b.overBy > 0 ? `, heading ${money(x.b.overBy, x.b.currency)} over` : ""}`)]

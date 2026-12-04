@@ -5,7 +5,7 @@
  * Everyone on the plan reads them; editors and managers post.
  */
 import type { Hono } from "hono";
-import { freeModeration } from "@rakuplan/shared";
+import { freeModeration, sectionsWithoutBudget, type MoneyLevel } from "@rakuplan/shared";
 import type { Clock, Db, User } from "./ports";
 import { canEdit, type Role } from "./roles";
 import { notify } from "./notify";
@@ -22,6 +22,7 @@ export interface StatusDeps {
   clock: Clock;
   access: (planId: string, userId: string) => Promise<{ role: Role } | null>;
   notFound: { error: string };
+  moneyLevel: (planId: string, userId: string) => Promise<MoneyLevel>;
 }
 
 /** The latest update and whether one is due, for the plan page and Home. */
@@ -45,11 +46,13 @@ export function registerStatusUpdateRoutes(app: Hono<{ Variables: { user: User }
       [id],
     );
     const state = await updateState(db, clock.now(), id);
+    // A posted update may hold a Budget section: people without budget access read it without that.
+    const noMoney = (await d.moneyLevel(id, c.get("user").id)) === "none";
     return c.json({
       canPost: canEdit(a.role),
       overdue: state.overdue,
       dueEveryDays: UPDATE_EVERY_DAYS,
-      items: rows.map((r) => ({ id: r.id, rag: r.rag, headline: r.headline, sections: JSON.parse(r.sections) as { title: string; text: string }[], source: r.source, author: r.name, createdAt: Number(r.created_at) })),
+      items: rows.map((r) => ({ id: r.id, rag: r.rag, headline: r.headline, sections: ((s: { title: string; text: string }[]) => (noMoney ? sectionsWithoutBudget(s) : s))(JSON.parse(r.sections)), source: r.source, author: r.name, createdAt: Number(r.created_at) })),
     });
   });
 

@@ -4,7 +4,7 @@
  * plan on that request; every view is logged and the grant can be revoked at any time.
  */
 import type { Hono } from "hono";
-import { BRAND, exportPlan, freeModeration } from "@rakuplan/shared";
+import { BRAND, exportPlan, freeModeration, withoutMoney } from "@rakuplan/shared";
 import { openCases } from "./safetyCases";
 import { customerWho, readWho, teamWho } from "./authors";
 import type { Mailer } from "./mail";
@@ -255,7 +255,7 @@ export function registerSupportRoutes(app: Hono<{ Variables: { user: User } }>, 
     const room = await loadRoom(db, g.plan_id);
     if (!room) return c.json({ error: "Not found." }, 404);
     await db.run(`INSERT INTO support_access_log (id, grant_id, staff_id, viewed_at) VALUES (?, ?, ?, ?)`, [crypto.randomUUID(), g.id, user.id, clock.now()]);
-    return c.json({ planId: g.plan_id, title: room.plan.title, until: Number(g.expires_at), text: exportPlan(room.plan) });
+    return c.json({ planId: g.plan_id, title: room.plan.title, until: Number(g.expires_at), text: exportPlan(withoutMoney(room.plan)) }); // support isn't on any budget list
   });
 }
 

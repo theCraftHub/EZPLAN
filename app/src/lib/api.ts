@@ -1,5 +1,5 @@
 /** Calls to our own server. Every change is JSON, which the server requires (blocks cross-site forms). */
-import type { AiReview, MasterPart, Op, PermissionKey, PersonAvailability, Plan, PlanCheckResult, ReportText, RoleKey, StatusFacts, SuggestionKind, WorkWeek } from "@rakuplan/shared";
+import type { AiReview, MasterPart, Op, PermissionKey, PersonAvailability, Plan, PlanCheckResult, ReportText, RoleKey, StatusFacts, SuggestionKind, WageTotals, WorkWeek } from "@rakuplan/shared";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly body: unknown) {
@@ -138,6 +138,8 @@ export interface PlanDetail {
   canArchive?: boolean;
   /** Sees the plan's money (costs, totals, rates). */
   canSeeBudget?: boolean;
+  /** Budget viewers without wages: the cost worked out from hourly rates, as totals only (no rates are sent). */
+  wageTotals?: WageTotals | null;
   plan: Plan;
   people: People;
   workWeek: WorkWeek;
@@ -169,7 +171,7 @@ export interface MasterData {
   today: string;
   workWeek: WorkWeek;
   people: Record<string, PersonAvailability>;
-  parts: { key: string; planId: string; title: string; plan: Plan; lead: string | null; needs: string[] }[];
+  parts: { key: string; planId: string; title: string; plan: Plan; lead: string | null; needs: string[]; wageTotals?: WageTotals | null }[];
   departments: { name: string; contact: string | null; role: string | null }[];
 }
 export interface MasterThread { scope: string; title: string; count: number; last: { author: string; body: string; at: number } | null }

@@ -3,8 +3,14 @@
  * (Durable Object sockets in the cloud, `ws` sockets self-hosted); this class handles messages,
  * applies edits through PlanRoomCore one at a time, confirms them to the sender, broadcasts
  * them to everyone, and keeps presence up to date.
+ *
+ * Money: each connection knows its person's money level (shared/src/redact.ts), worked out when it
+ * opened (a reconnect works it out again; budget access changes end open connections). Every message
+ * is sent at the receiver's level: without budget access the welcome plan has no costs, and a cost
+ * edit arrives as the same edit with no amount (`value: null`), so everyone's version numbers stay in
+ * step; without wages, people's hourly rates are left out.
  */
-import { LIVE_MAX_MESSAGE, parseOp, type Actor, type ClientMessage, type OpEnvelope, type PresencePerson, type ServerMessage } from "@rakuplan/shared";
+import { LIVE_MAX_MESSAGE, messageFor, parseOp, touchesMoney, type Actor, type ClientMessage, type MoneyLevel, type OpEnvelope, type PresencePerson, type ServerMessage } from "@rakuplan/shared";
 import { PlanRoomCore } from "./room";
 import type { ApplyResult } from "./ports";
 
@@ -14,10 +20,15 @@ export type LiveRole = Role;
 export interface Peer {
   actor: Actor;
   role: LiveRole;
+  /** How much money this connection may receive; missing means none (connections from before money access). */
+  money?: MoneyLevel;
   send(message: string): void;
   /** Ends this connection (access removed or role changed). */
   close?(code: number, reason: string): void;
 }
+
+/** Why a cost edit is refused (live and over HTTP). */
+export const NO_MONEY_WRITE = "Only people who can see this plan's budget can change costs.";
 
 /** Close code telling the app its access changed: it reloads the plan (or shows it's gone). */
 export const ACCESS_CHANGED = 4003;
@@ -49,9 +60,13 @@ export class LiveRoom {
   }
 
   private broadcast(message: ServerMessage, except?: Peer) {
-    const text = JSON.stringify(message);
+    // One text per money level, made once.
+    const texts = new Map<MoneyLevel, string>();
     for (const p of this.peers()) {
       if (p === except) continue;
+      const level = p.money ?? "none";
+      let text = texts.get(level);
+      if (text === undefined) texts.set(level, (text = JSON.stringify(messageFor(message, level))));
       try {
         p.send(text);
       } catch {
@@ -99,7 +114,7 @@ export class LiveRoom {
         const since = typeof msg.since === "number" ? msg.since : undefined;
         const c = await this.core.catchUp(since);
         if (!c) return reply({ t: "error", error: "This plan no longer exists." });
-        return reply({ t: "welcome", ...c });
+        return reply(messageFor({ t: "welcome", ...c }, peer.money ?? "none"));
       }
       if (msg.t === "edit") {
         const opId = typeof msg.opId === "string" ? msg.opId : "";
@@ -108,6 +123,7 @@ export class LiveRoom {
         if (op?.kind === "approve" ? peer.role === "viewer" : !canEdit(peer.role)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "You can view this plan but not change it." });
         const okId = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 64;
         if (!op || !okId(msg.opId) || !okId(msg.clientId)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "This edit isn't valid." });
+        if (touchesMoney(op) && (peer.money ?? "none") === "none") return reply({ t: "ack", opId, status: "rejected", version: -1, error: NO_MONEY_WRITE });
         // "Done by" comes from the connection's signed-in person, never the message.
         const result = await this.core.apply({ opId: msg.opId, clientId: msg.clientId, op }, peer.actor);
         if (result.status === "missing") return reply({ t: "error", error: "This plan no longer exists." });

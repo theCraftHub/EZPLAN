@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronRight, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
-import { money, type Op, type PersonAvailability, type Plan, type WorkWeek } from "@rakuplan/shared";
+import { money, type Op, type PersonAvailability, type Plan, type WageTotals, type WorkWeek } from "@rakuplan/shared";
 import { api, type AiState, type UpdateState } from "../../lib/api";
 import { plural, shortDate } from "../../lib/format";
 import { Link } from "../../lib/router";
@@ -21,7 +21,7 @@ import { PlanCheck } from "./PlanCheck";
 import { TryChange } from "./TryChange";
 
 type Math = NonNullable<ReturnType<typeof usePlanMath>>;
-type Props = { inMaster?: boolean; plan: Plan; math: Math; today: string; canEdit: boolean; edit: (op: Op) => void; planId: string; version: number; statusUpdate: UpdateState; people: Record<string, PersonAvailability>; workWeek: WorkWeek; raidOpen: { risks: number; issues: number } };
+type Props = { inMaster?: boolean; plan: Plan; math: Math; today: string; canEdit: boolean; edit: (op: Op) => void; planId: string; version: number; statusUpdate: UpdateState; people: Record<string, PersonAvailability>; workWeek: WorkWeek; raidOpen: { risks: number; issues: number }; wageTotals?: WageTotals | null };
 
 /** The open sections plus these, none of them hidden. */
 const reveal = (p: SectionPrefs, ids: SectionId[]): SectionPrefs => ({ ...p, hidden: p.hidden.filter((x) => !ids.includes(x)), open: [...p.open, ...ids.filter((x) => !p.open.includes(x))] });
@@ -30,9 +30,9 @@ const localDay = (ms: number) => { const d = new Date(ms); return `${d.getFullYe
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export function Overview(p: Props) {
-  const { plan, math, today, canEdit, edit, planId, version, statusUpdate, people, workWeek, raidOpen, inMaster } = p;
+  const { plan, math, today, canEdit, edit, planId, version, statusUpdate, people, workWeek, raidOpen, inMaster, wageTotals } = p;
   const { me, manager, tick } = usePlanCtx();
-  const budget = usePlanBudget(plan, planId, people, workWeek);
+  const budget = usePlanBudget(plan, planId, people, workWeek, wageTotals);
   const workload = useWorkload(plan, math, people, workWeek, today);
   const activity = useActivity(planId, version + tick).items;
   // Problems the person chose not to see again stay out of Needs attention too. Plan Check reports each change here.

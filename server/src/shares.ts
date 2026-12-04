@@ -5,7 +5,7 @@
  * rules (who may share outside the company). Shared copies leave out email addresses.
  */
 import type { Context, Hono } from "hono";
-import type { Plan } from "@rakuplan/shared";
+import { peopleWithoutRates, withoutMoney, type PersonAvailability, type Plan } from "@rakuplan/shared";
 import type { Db, Clock, User } from "./ports";
 import { randomToken, sha256 } from "./sessions";
 import { audit, companyOf } from "./orgs";
@@ -24,14 +24,14 @@ export interface ShareDeps {
   notFound: { error: string };
   access: (planId: string, userId: string) => Promise<Access>;
   /** Availability saved for the plan, by name. */
-  people: (planId: string) => Promise<Record<string, unknown>>;
+  people: (planId: string) => Promise<Record<string, PersonAvailability>>;
   workWeek: (planId: string) => Promise<unknown>;
   limited: (c: Context, subject: string) => Promise<Response | null>;
 }
 
-/** A plan as the public may see it: no email addresses. */
+/** A plan as the public may see it: no email addresses, and never any money (costs; rates are left out of people). */
 function publicPlan(plan: Plan): Plan {
-  const p = structuredClone(plan);
+  const p = structuredClone(withoutMoney(plan));
   p.team = p.team.map((m) => ({ name: m.name }));
   return p;
 }
@@ -74,7 +74,7 @@ export function registerPublicShareRoute(app: Hono, d: ShareDeps) {
     if (since === undefined) await db.run(`UPDATE share_links SET last_opened_at = ?, opens = opens + 1 WHERE id = ?`, [now, row.id]);
     else if (Number(since) === room.seq) return c.json({ version: room.seq, unchanged: true });
     c.header("x-robots-tag", "noindex, nofollow");
-    return c.json({ version: room.seq, plan: publicPlan(room.plan), people: await d.people(row.plan_id), workWeek: await d.workWeek(row.plan_id), today: clock.today(), expiresAt: row.expires_at === null ? null : Number(row.expires_at) });
+    return c.json({ version: room.seq, plan: publicPlan(room.plan), people: peopleWithoutRates(await d.people(row.plan_id)), workWeek: await d.workWeek(row.plan_id), today: clock.today(), expiresAt: row.expires_at === null ? null : Number(row.expires_at) });
   });
 }
 

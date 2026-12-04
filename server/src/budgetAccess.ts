@@ -7,6 +7,7 @@
  * question, other code acts on it.
  */
 import type { Hono } from "hono";
+import type { MoneyLevel } from "@rakuplan/shared";
 import type { Clock, Db, User } from "./ports";
 import type { Role } from "./roles";
 import { audit } from "./orgs";
@@ -56,6 +57,19 @@ export async function canSeeBudget(db: Db, planId: string, userId: string, plan?
   return p ? (await budgetRights(db, planId, userId, p)).see : false;
 }
 
+/**
+ * How much of the plan's money this person gets (see shared/src/redact.ts): "none" without budget
+ * access; on company plans "wages" only with `finance.wages` as well (individual rates and wage-based
+ * cost per task), else "budget"; on personal plans budget access is "wages" (there are no company
+ * wages to protect). The caller has already checked they can open the plan.
+ */
+export async function moneyLevel(db: Db, planId: string, userId: string, plan?: BudgetPlan): Promise<MoneyLevel> {
+  const p = plan ?? (await planOf(db, planId));
+  if (!p || !(await budgetRights(db, planId, userId, p)).see) return "none";
+  if (!p.org_id) return "wages";
+  return hasPermission(await permissionsOf(db, p.org_id, userId), "finance.wages") ? "wages" : "budget";
+}
+
 /** The people and departments added to a plan's budget, by name. */
 export async function budgetGrants(db: Db, planId: string): Promise<BudgetGrants> {
   const users = await db.all<{ id: string; name: string }>(`SELECT u.id, u.name FROM budget_grants g JOIN users u ON u.id = g.value WHERE g.plan_id = ? AND g.kind = 'user' ORDER BY lower(u.name)`, [planId]);
@@ -68,6 +82,8 @@ export interface BudgetAccessDeps {
   clock: Clock;
   notFound: { error: string };
   access: (planId: string, userId: string) => Promise<BudgetPlan | null>;
+  /** Ends the plan's open live connections, so everyone reconnects with their new access. */
+  reconnectAll?: (planId: string) => Promise<void>;
 }
 
 const MAX_USERS = 1000;
@@ -160,6 +176,8 @@ export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User }
       const removed = [...before.users.filter((u) => !isIds.has(u.id)).map((u) => u.name), ...before.departments.filter((x) => !isDeps.has(deptKey(x))).map((x) => `${x} department`)];
       if (added.length || removed.length) await audit(db, now, a.org_id, { id: user.id, name: user.name }, "budget.access", a.title, { added: added.slice(0, 50), removed: removed.slice(0, 50) });
     }
+    // Open connections carry the access they had when they opened: someone taken off gets no more money.
+    await d.reconnectAll?.(id);
     return c.json({ canManage: true, grants: after, always: await always(a) });
   });
 }

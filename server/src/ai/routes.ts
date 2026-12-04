@@ -20,6 +20,10 @@ import {
   type SuggestionKind,
   type Suppression,
   type WorkWeek,
+  type MoneyLevel,
+  planFor,
+  ratesOf,
+  withoutMoney,
 } from "@rakuplan/shared";
 import type { StoredRoomState } from "../room";
 import { sha256 } from "../sessions";
@@ -40,6 +44,8 @@ export interface AiDeps {
   loadRoom(planId: string): Promise<StoredRoomState | null>;
   loadPeople(planId: string): Promise<Record<string, PersonAvailability>>;
   workWeekOf(workspaceId: string): Promise<WorkWeek>;
+  /** How much of the plan's money this person gets (budgetAccess.ts). */
+  moneyLevel(planId: string, userId: string): Promise<MoneyLevel>;
 }
 
 const KINDS: SuggestionKind[] = ["missingStep", "risk", "suggestion", "tip"];
@@ -180,7 +186,8 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     if (limit) return c.json({ error: limit }, 429);
     const room = await d.loadRoom(id);
     if (!room) return c.json(notFound, 404);
-    const planText = exportPlan(room.plan);
+    // Never any money in the check: its result is kept and shown to everyone on the plan.
+    const planText = exportPlan(withoutMoney(room.plan));
     const declined: Suppression[] = (await suppressionsOf(id)).map((s) => ({ kind: s.kind, text: s.text, taskIds: s.taskIds }));
     const ai = d.ai;
     const { result, held, attempts } = await withRefusalRule(() => ai.review({ planText, declined, injectionFlags: detectInjection(planText) }));
@@ -239,9 +246,12 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     const workWeek = await d.workWeekOf(a.workspace_id);
     const schedule = await scheduleOf(d.db, id, room.plan as Plan, { workWeek, today, people }, levelPlan);
     const since = typeof b?.since === "string" && /^\d{4}-\d{2}-\d{2}$/.test(b.since) ? b.since : undefined;
-    const rates = Object.fromEntries(Object.entries(people).filter(([, p]) => p.rate !== undefined).map(([n, p]) => [n, p.rate!]));
+    // Facts (and so the AI prompt) for this person: without budget access, no money at all. Budget
+    // viewers get totals only (the facts never hold rates or per-task amounts).
+    const money = await d.moneyLevel(id, user.id);
+    const rates = money === "none" ? {} : ratesOf(people);
     const time = (await d.db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [id])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
-    const facts = statusFacts(room.plan, schedule, progressOf(room.plan, schedule, { workWeek, today }), { today, rates, time, ...(since ? { since } : {}) });
+    const facts = statusFacts(planFor(room.plan, money), schedule, progressOf(room.plan, schedule, { workWeek, today }), { today, rates, time, ...(since ? { since } : {}) });
     const template = templateReport(facts);
     if (b?.ai !== true) return c.json({ facts, text: template, source: "template" });
     if (!canEdit(a.role)) return c.json({ error: "Only people who can edit this plan can run AI reports." }, 403);

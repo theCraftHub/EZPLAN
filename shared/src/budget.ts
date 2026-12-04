@@ -59,7 +59,42 @@ export interface Budget {
 
 const round = (n: number) => Math.round(n * 100) / 100;
 
-export function budgetOf(plan: Plan, opts: { rates?: Record<string, number>; time?: TimeEntry[]; workWeek?: Partial<WorkWeek> } = {}): Budget {
+/**
+ * The part of a plan's budget that comes from hourly rates, as plan and phase totals only. Sent to
+ * budget viewers who may not see wages (company plans without `finance.wages`): they get costs set
+ * on tasks per task, and this, never rates or wage-based amounts per task or per person.
+ */
+export interface WageTotals {
+  planned: number;
+  actual: number;
+  forecast: number;
+  byPhase: Record<string, { planned: number; actual: number }>;
+}
+
+export function wageTotalsOf(plan: Plan, opts: { rates?: Record<string, number>; time?: TimeEntry[]; workWeek?: Partial<WorkWeek> }): WageTotals | null {
+  if (!opts.rates || !Object.keys(opts.rates).length) return null;
+  const all = budgetOf(plan, opts);
+  const set = budgetOf(plan, { ...opts, rates: {} });
+  const byPhase: WageTotals["byPhase"] = {};
+  for (const ph of all.byPhase) {
+    const s = set.byPhase.find((x) => x.phaseId === ph.phaseId);
+    const planned = round(ph.planned - (s?.planned ?? 0)), actual = round(ph.actual - (s?.actual ?? 0));
+    if (planned || actual) byPhase[ph.phaseId] = { planned, actual };
+  }
+  const t = { planned: round(all.planned - set.planned), actual: round(all.actual - set.actual), forecast: round(all.forecast - set.forecast), byPhase };
+  return t.planned || t.actual || t.forecast ? t : null;
+}
+
+/** Rates as a name → hourly rate map (plan people without a rate are left out). */
+export function ratesOf(people: Record<string, { rate?: number }>): Record<string, number> {
+  return Object.fromEntries(Object.entries(people).filter(([, a]) => a?.rate !== undefined).map(([n, a]) => [n, a.rate!]));
+}
+
+/**
+ * `wageTotals`: for budget viewers without wages, the rate-based part worked out by the server, added
+ * to the plan and phase totals (tasks show only what's set on them).
+ */
+export function budgetOf(plan: Plan, opts: { rates?: Record<string, number>; time?: TimeEntry[]; workWeek?: Partial<WorkWeek>; wageTotals?: WageTotals | null } = {}): Budget {
   const dayHours = planDayLength(plan, opts.workWeek);
   const rate = (t: Task) => {
     if (!t.owner || !opts.rates) return undefined;
@@ -92,6 +127,17 @@ export function budgetOf(plan: Plan, opts: { rates?: Record<string, number>; tim
     byPhase.push({ ...row, planned: round(row.planned), actual: round(row.actual) });
   }
   if (opts.rates && Object.keys(opts.rates).length) hasMoney = hasMoney || allTasks(plan).some((t) => rate(t) !== undefined);
+  const w = opts.wageTotals;
+  if (w) {
+    planned += w.planned;
+    actual += w.actual;
+    forecast += w.forecast;
+    for (const row of byPhase) {
+      const x = w.byPhase[row.phaseId];
+      if (x) Object.assign(row, { planned: round(row.planned + x.planned), actual: round(row.actual + x.actual) });
+    }
+    hasMoney = true;
+  }
   return { currency: plan.currency ?? null, planned: round(planned), actual: round(actual), forecast: round(forecast), loggedHours: round(loggedHours), overBy: round(Math.max(0, forecast - planned)), tasks, byPhase, hasMoney };
 }
 
