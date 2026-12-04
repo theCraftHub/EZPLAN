@@ -93,8 +93,8 @@ Finance permissions and `grant.*` are grantable only by `grant.any` holders. `ow
 | Department admin | People, Plans (incl. `plans.manageAll`) and Sharing, limited to their department; `grant.management`; `ai.use` |
 | Helpdesk | `support.inbox`, `security.sessions`, `people.invite` (resend only), `plans.request`, `ai.use` |
 | Auditor | `security.audit`, `plans.seeAll`, `plans.request`, `ai.use` |
-| Member | `plans.request`, `share.outside`, `share.download`, `ai.use` |
-| Guest | nothing beyond the plans they are invited to |
+| Member | `plans.request`, `share.outside`, `share.links`, `share.download`, `ai.use` (company rules still restrict sharing, e.g. Strict) |
+| Guest | `share.download` for the plans they are invited to (if company rules allow); nothing else; can't be given other permissions or custom roles |
 (The Owner sees every company budget by default but not wages; Super Admin holds no Finance
 permissions by default. Both may grant themselves any Finance permission, which is audited.)
 
@@ -105,6 +105,14 @@ saved bundles (name, permissions, optional "limited to their department"), creat
 they hold. Changing a custom role updates everyone who has it (preview first: "affects 12 people").
 
 ## Grant rules and guardrails
+- Changing someone's role counts as granting every permission the new role adds; deleting or editing a
+  custom role counts as granting what its holders gain; undo re-checks the same rules for each person.
+- Department-limited holders can only give department-limited access, and only to people in their
+  department; custom roles they create are always "limited to their department".
+- You can only change, deactivate or offboard someone if you could grant every permission they hold
+  (never act on someone more powerful), and never the Owner.
+- Ownership moves only by transfer: the Owner picks an active member, who becomes Owner; the old Owner
+  becomes Super Admin. Audited.
 - You may give or take a permission only if you may grant it (see above) and the person isn't the
   Owner (only the Owner changes the Owner's permissions, apart from `own`, which never changes).
 - At least one active person must keep `grant.any` (the Owner always does).
