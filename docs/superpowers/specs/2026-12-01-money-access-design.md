@@ -89,6 +89,12 @@ whole company (999+ people) set without typing them one by one.
   their default rate.
 - Audit: "changed the hourly rate for 47 people", "set the Support department rate", never amounts.
 
+**Known limits**
+- Money a person types themselves into a status update outside its Budget section (headline or other
+  sections) is shown to everyone who can read the plan's updates; only AI wording is checked.
+- Plan requests: approvers see a request's costs only if they hold `finance.budgets`; the costs are
+  kept and saved when the plan is approved.
+
 **Screens for people without access**
 - No Budget section, no Cost column, no "Add costs" setup button, no cost fields in the task sheet,
   no hourly rate in person sheets, no budget lines in reports or the master roll-up, no "over budget"
