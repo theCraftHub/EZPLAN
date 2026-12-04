@@ -127,6 +127,9 @@ they hold. Changing a custom role updates everyone who has it (preview first: "a
   "Plan requests" list (Home and the admin console): open the request's preview, approve (the plan is
   created, the requester becomes its manager) or deny with a reason. The requester is told either way.
 - `plans.create` holders make plans directly, as today. Personal workspaces are unaffected.
+- Nobody approves their own request (four-eyes). The requester becomes the plan's maker.
+- `plans.master` holders may create the plans inside a master plan when they import it, without
+  `plans.create`.
 
 ## Existing companies
 Existing role names map to the new roles with the defaults above; nobody loses access they had,
