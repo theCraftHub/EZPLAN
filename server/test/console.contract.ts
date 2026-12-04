@@ -83,7 +83,7 @@ export function consoleContract(hostName: string, factory: HostFactory) {
       expect(resent.body.undoId).toBeNull();
       const ben = await bulk({ action: "department", value: "North", ids: [ana, cy], dryRun: true }, BEN);
       expect(ben.body.changes.map((c: { name: string }) => c.name)).toEqual(["Ana Lima"]);
-      expect(ben.body.skipped[0]).toMatchObject({ name: "Cy Help", reason: "Outside your department's workspaces." });
+      expect(ben.body.skipped[0]).toMatchObject({ name: "Cy Help", reason: "They hold permissions you can't give." }); // never someone more powerful
       expect((await bulk({ action: "role", value: "admin", ids: [ana], dryRun: true }, BEN)).body.skipped[0].reason).toBe("You can't make someone Admin.");
       expect((await bulk({ action: "deactivate", ids: [ola], dryRun: true })).body.skipped[0].reason).toMatch(/That's you/);
       expect((await bulk({ action: "deactivate", ids: [ola], dryRun: true }, BEN)).body.skipped[0].reason).toBe("Only an Owner can change an Owner.");

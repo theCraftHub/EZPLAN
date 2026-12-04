@@ -415,6 +415,7 @@ function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; user
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [run, setRun] = useState<BulkAction | null>(null);
+  const [transfer, setTransfer] = useState<string | null>(null);
   useEffect(() => { api.orgPerson(org.id, userId).then(setD).catch((e) => setError(msg(e, "Couldn't load this person."))); }, [org.id, userId]);
   useEffect(() => {
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
@@ -460,6 +461,19 @@ function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; user
               </div>
             )}
             {run && <BulkRun org={org} action={run} ids={[p.id]} onDone={onChanged} onCancel={() => setRun(null)} />}
+            {org.can.seats && p.kind === "person" && p.status === "active" && p.role !== "owner" && p.role !== "guest" && (
+              transfer === null
+                ? <Button variant="secondary" className="self-start" onClick={() => api.transferOwnership(org.id, p.id, true).then(() => setTransfer(p.name)).catch((e) => setNote(msg(e, "Couldn't check that.")))}>Transfer ownership…</Button>
+                : (
+                  <section aria-label="Transfer ownership" className="flex flex-col gap-2 rounded-2xl bg-surface-2 p-4 ring-1 ring-line">
+                    <p className="m-0 text-[15px]">{transfer} becomes the Owner (seats, billing, the company itself). You become a Super admin. Only the new Owner can undo this.</p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button variant="danger" onClick={() => api.transferOwnership(org.id, p.id, false).then(() => location.reload()).catch((e) => setNote(msg(e, "Couldn't transfer ownership.")))}>Transfer ownership</Button>
+                      <Button variant="ghost" onClick={() => setTransfer(null)}>Cancel</Button>
+                    </div>
+                  </section>
+                )
+            )}
             {d.activity.length > 0 && (
               <section aria-label="Recent activity" className="flex flex-col gap-1">
                 <h3 className="m-0 text-[15px] font-bold">Recent activity</h3>

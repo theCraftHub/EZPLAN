@@ -889,8 +889,9 @@ export function createApp(ports: Ports) {
     const company = await companyOf(db, a.workspace_id);
     if (company && !(await isInsider(db, company.orgId, email))) {
       const mine = await permissionsOf(db, company.orgId, user.id);
-      const wide = hasPermission(mine, "plans.manageAll");
-      if (mine && !hasPermission(mine, "share.outside")) return c.json({ error: "Your role can't invite people from outside the company." }, 403);
+      const here = { workspaces: [a.workspace_id] };
+      const wide = hasPermission(mine, "plans.manageAll", here);
+      if (mine && !hasPermission(mine, "share.outside", here)) return c.json({ error: "Your role can't invite people from outside the company." }, 403);
       if (company.rules.outsideInvites === "admins" && !wide) return c.json({ error: `${company.name} only lets Owners and Admins invite people from outside the company.` }, 403);
       if (company.rules.outsideInvites === "managers" && a.ws_role !== "manager" && !wide) return c.json({ error: `${company.name} only lets managers invite people from outside the company.` }, 403);
     }
@@ -1024,8 +1025,9 @@ export function createApp(ports: Ports) {
     const company = await companyOf(db, a.workspace_id);
     if (company) {
       const mine = await permissionsOf(db, company.orgId, user.id);
-      if (mine && !hasPermission(mine, "share.download")) return c.json({ error: "Your role can't download plan files." }, 403);
-      if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll")) return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
+      const here = { workspaces: [a.workspace_id] };
+      if (mine && !hasPermission(mine, "share.download", here)) return c.json({ error: "Your role can't download plan files." }, 403);
+      if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll", here)) return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
       await audit(db, clock.now(), company.orgId, { id: user.id, name: user.name }, "plan.exported", room.plan.title, { planId: id });
     }
     const text = exportPlan(room.plan, { hoursPerDay: hoursPerDay(parseWorkWeek(a.work_week)) });

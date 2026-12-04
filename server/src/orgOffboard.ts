@@ -174,9 +174,10 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!hasPermission(x.p, "plans.manageAll")) return c.json({ error: "Your role can't change plan owners." }, 403);
+    if (!x.p.set.has("plans.manageAll")) return c.json({ error: "Your role can't change plan owners." }, 403);
     const plan = (await orgPlans(db, x.org.id)).find((p) => p.id === c.req.param("planId"));
     if (!plan) return c.json({ error: "That plan isn't in this company." }, 404);
+    if (!hasPermission(x.p, "plans.manageAll", { workspaces: [plan.workspace_id] })) return c.json({ error: "Outside your department's workspaces." }, 403);
     const b = await c.req.json<{ userId?: unknown }>().catch(() => null);
     const owner = (await recipients(db, x.org.id, "")).find((p) => p.id === b?.userId);
     if (!owner) return c.json({ error: "Choose someone in the company." }, 400);
@@ -197,10 +198,11 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     if (!(preset in RULE_PRESETS)) return c.json({ error: "Choose Standard, Strict or Open." }, 400);
     const everyone = await everyonesPermissions(db, x.org.id);
     const count = (ok: (p: Perms) => boolean) => everyone.filter(ok).length;
-    const companyWide = (p: Perms) => hasPermission(p, "plans.manageAll");
+    // Counted where they hold it at all (a department-limited holder, in their department).
+    const companyWide = (p: Perms) => p.set.has("plans.manageAll");
     const manager = (p: Perms) => companyWide(p) || ROLE_WORKSPACES[p.role] === "manageAll" || ROLE_WORKSPACES[p.role] === "manageOwn";
-    const inviters = (rule: string) => count((p) => hasPermission(p, "share.outside") && (rule === "admins" ? companyWide(p) : rule === "managers" ? manager(p) : worksInWorkspaces(p)));
-    const exporters = (rule: string) => count((p) => hasPermission(p, "share.download") && (rule === "admins" ? companyWide(p) : true));
+    const inviters = (rule: string) => count((p) => p.set.has("share.outside") && (rule === "admins" ? companyWide(p) : rule === "managers" ? manager(p) : worksInWorkspaces(p)));
+    const exporters = (rule: string) => count((p) => p.set.has("share.download") && (rule === "admins" ? companyWide(p) : true));
     const now = clock.now();
     const guests = Number((await db.first<{ n: number }>(
       `SELECT COUNT(DISTINCT pm.user_id) AS n FROM plan_members pm JOIN plans p ON p.id = pm.plan_id JOIN workspaces w ON w.id = p.workspace_id

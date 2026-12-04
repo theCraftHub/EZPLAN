@@ -27,3 +27,30 @@ describe("migration 7 keeps plan members and invites", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe("migration 26 keeps company members and maps their old roles", () => {
+  it("copies every org_members row with empty added and removed lists, then accepts the new roles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mig-"));
+    const db = new NodeSqliteDb(join(dir, "db.sqlite"));
+    await db.run(`CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)`);
+    for (const m of MIGRATIONS.filter((x) => x.id <= 25)) await db.batch([...m.statements.map((sql) => ({ sql })), { sql: `INSERT INTO schema_migrations VALUES (?, ?, 0)`, params: [m.id, m.name] }]);
+    const roles = ["owner", "admin", "dept_admin", "helpdesk", "auditor", "member", "guest"];
+    await db.batch([
+      { sql: `INSERT INTO users (id, name, email, created_at) VALUES ${roles.map((r) => `('u-${r}', '${r}', '${r}@x.com', 0)`).join(", ")}` },
+      { sql: `INSERT INTO organizations (id, name, industry, seats, settings, onboarding, created_by, created_at) VALUES ('o1', 'Co', NULL, 10, '{}', '{}', 'u-owner', 0)` },
+      { sql: `INSERT INTO workspaces (id, name, work_week, created_at, org_id) VALUES ('w1', 'W', '{}', 0, 'o1')` },
+      ...roles.map((r, i) => ({ sql: `INSERT INTO org_members (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at) VALUES ('o1', ?, ?, ?, ?, '["w1"]', 'invite', ?, ?, ?)`, params: [`u-${r}`, r, i === 6 ? "deactivated" : "active", i % 2 ? "Yard" : null, i, i * 10, i === 6 ? 99 : null] })),
+      { sql: `INSERT INTO org_invites (id, org_id, token_hash, email, role, created_by, created_at, expires_at) VALUES ('i1', 'o1', 'h', 'n@x.com', 'auditor', 'u-owner', 0, 1)` },
+    ]);
+    const before = await db.all(`SELECT org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at FROM org_members ORDER BY user_id`);
+    expect(await migrate(db, 0)).toContain(26);
+    expect(await db.all(`SELECT org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at FROM org_members ORDER BY user_id`)).toEqual(before);
+    expect(await db.all(`SELECT DISTINCT added, removed, custom_role FROM org_members`)).toEqual([{ added: "[]", removed: "[]", custom_role: null }]);
+    expect((await db.first<{ added: string }>(`SELECT added FROM org_invites WHERE id = 'i1'`))?.added).toBe("[]");
+    // Old role names are the new roles' keys, so each keeps its defaults; the new roles are accepted.
+    for (const r of ["super_admin", "finance_admin", "security_admin", "pmo"]) await db.run(`UPDATE org_members SET role = ? WHERE user_id = 'u-member'`, [r]);
+    await expect(db.run(`UPDATE org_members SET role = 'boss'`)).rejects.toThrow();
+    expect(await db.all(`SELECT name FROM sqlite_master WHERE name IN ('org_roles', 'budget_grants', 'org_members_user') ORDER BY name`)).toEqual([{ name: "budget_grants" }, { name: "org_members_user" }, { name: "org_roles" }]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

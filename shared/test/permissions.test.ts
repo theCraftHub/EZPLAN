@@ -16,11 +16,11 @@ const SPEC_DEFAULTS: Record<string, string[]> = {
   finance_admin: [...FINANCE, "ai.spending", "plans.seeAll", "plans.request", "ai.use"],
   security_admin: [...SECURITY, "people.offboard", "plans.request", "ai.use"],
   pmo: ["plans.seeAll", "plans.master", "plans.create", "plans.approve", "finance.time", "ai.use"],
-  dept_admin: [...PEOPLE, ...PLANS.filter((k) => k !== "plans.manageAll"), "grant.management", "ai.use"],
+  dept_admin: [...PEOPLE, ...PLANS, ...SHARING, "grant.management", "ai.use"],
   helpdesk: ["support.inbox", "security.sessions", "people.invite", "plans.request", "ai.use"],
   auditor: ["security.audit", "plans.seeAll", "plans.request", "ai.use"],
-  member: ["plans.request", "share.outside", "share.download", "ai.use"],
-  guest: [],
+  member: ["plans.request", "share.outside", "share.links", "share.download", "ai.use"],
+  guest: ["share.download"],
 };
 const sorted = (x: Iterable<string>) => [...x].sort();
 
@@ -47,6 +47,8 @@ describe("permissions", () => {
     expect([owner.has("own"), owner.has("grant.any"), owner.has("share.links")]).toEqual([true, true, false]);
     const custom = effectivePermissions({ role: "member", custom: { permissions: ["plans.seeAll", "finance.time"], limited: false }, added: ["ai.use"] });
     expect(sorted(custom)).toEqual(["ai.use", "finance.time", "plans.seeAll"]);
+    // Guests can't be given more, nor a custom role.
+    expect(sorted(effectivePermissions({ role: "guest", added: ["plans.seeAll"], custom: { permissions: ["finance.wages"], limited: false } }))).toEqual(["share.download"]);
   });
 
   it("grant rules: global admins grant anything but ownership; management granters only management they hold", () => {

@@ -12,7 +12,7 @@ import { endAllSessions, randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
 import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
 import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
-import { assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, reaches, type Perms } from "./permissions";
+import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, type Perms } from "./permissions";
 
 export const UNDO_HOURS = 24;
 export const INACTIVE_DAYS = 60;
@@ -120,8 +120,9 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
       if (p.kind !== "invite") { skip("Already joined."); continue; }
     } else if (p.kind === "invite" && (action === "deactivate" || action === "reactivate")) { skip("Hasn't joined yet. Cancel the invite instead."); continue; }
     if (p.id === actor.id && (action === "role" || action === "deactivate")) { skip("That's you. Ask another Owner or Admin."); continue; }
-    if (holds(p).has("own") && !actorP.set.has("own")) { skip("Only an Owner can change an Owner."); continue; }
-    if (!reaches(actorP, need.key, { workspaces: p.workspaces, set: holds(p) }, need.resend ? { resend: true } : undefined)) { skip("Outside your department's workspaces."); continue; }
+    // Never the Owner (unless you are), only within your department when limited, nobody more powerful.
+    const cannot = actOnProblem(actorP, need.key, { workspaces: p.workspaces, set: holds(p) }, need.resend ? { resend: true } : undefined);
+    if (cannot) { skip(cannot); continue; }
     const freesSeat = p.seat;
     switch (action) {
       case "role": {
@@ -286,13 +287,40 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if ((BULK_ACTIONS as readonly string[]).includes(batch.action) && !mayBulk(x.p, batch.action as BulkAction)) return c.json({ error: "Your role can't undo this change." }, 403);
     if (batch.undone_at) return c.json({ error: "That change was already undone." }, 409);
     if (Number(batch.created_at) < now - UNDO_HOURS * 3_600_000) return c.json({ error: `Changes can be undone for ${UNDO_HOURS} hours. This one is older.` }, 409);
-    const before = JSON.parse(batch.payload) as Snapshot[];
+    const action = batch.action as BulkAction;
+    const all = JSON.parse(batch.payload) as Snapshot[];
+    // Undo re-checks the grant rules for each person, as if making the change now; anyone who fails is skipped.
+    const current = new Map((await everyonesPermissions(db, x.org.id, true)).map((m) => [m.userId, m]));
+    const need0 = BULK_NEEDS[action] ?? BULK_NEEDS.role;
+    const before: Snapshot[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    for (const s of all) {
+      let problem: string | null;
+      if (s.kind === "person") {
+        const cur = current.get(s.userId);
+        if (!cur) { skipped.push({ id: s.userId, reason: "Not in this company any more." }); continue; }
+        if (action === "role") {
+          const customRow = s.custom_role ? await db.first<{ id: string; name: string; permissions: string; limited: number }>(`SELECT id, name, permissions, limited FROM org_roles WHERE id = ? AND org_id = ?`, [s.custom_role, x.org.id]) : null;
+          const custom = customRow ? { id: customRow.id, name: customRow.name, permissions: list(customRow.permissions).filter(isPermissionKey), limited: Number(customRow.limited) === 1 } : null;
+          problem = await changeProblem(db, x.org.id, { ...x.p, userId: user.id }, { userId: s.userId, role: cur.role, set: cur.set, workspaces: cur.workspaces },
+            { role: s.role, custom, added: s.added === undefined ? cur.added : list(s.added).filter(isPermissionKey), removed: s.removed === undefined ? cur.removed : list(s.removed).filter(isPermissionKey) });
+        } else problem = actOnProblem(x.p, need0.key, cur, need0.resend ? { resend: true } : undefined);
+      } else {
+        const inv = await db.first<{ role: OrgRole; added: string; workspace_id: string | null }>(`SELECT role, added, workspace_id FROM org_invites WHERE id = ?`, [s.id]);
+        if (!inv) { skipped.push({ id: `invite:${s.id}`, reason: "That invite is gone." }); continue; }
+        problem = actOnProblem(x.p, need0.key, { workspaces: inv.workspace_id ? [inv.workspace_id] : [], set: effectivePermissions({ role: inv.role, added: list(inv.added) }) }, need0.resend ? { resend: true } : undefined)
+          ?? (action === "role" ? assignProblem(x.p, s.role, list(s.added).filter(isPermissionKey)) : null);
+      }
+      if (problem) skipped.push({ id: s.kind === "person" ? s.userId : `invite:${s.id}`, reason: problem });
+      else before.push(s);
+    }
     // Putting people back must fit in the seats.
     let need = 0;
     for (const s of before) {
       if (s.kind === "person") {
         const cur = await db.first<{ role: OrgRole; status: string }>(`SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?`, [x.org.id, s.userId]);
-        need += Number(s.status === "active" && usesSeat(s.role)) - Number(cur?.status === "active" && usesSeat(cur.role));
+        const role = action === "role" ? s.role : cur?.role ?? s.role, status = action === "deactivate" || action === "reactivate" ? s.status : cur?.status ?? s.status;
+        need += Number(status === "active" && usesSeat(role)) - Number(cur?.status === "active" && usesSeat(cur.role));
       } else {
         const cur = await db.first<{ role: OrgRole; revoked_at: number | null; accepted_by: string | null; expires_at: number }>(`SELECT role, revoked_at, accepted_by, expires_at FROM org_invites WHERE id = ?`, [s.id]);
         const was = !s.revoked_at && s.expires_at > now && usesSeat(s.role);
@@ -301,17 +329,25 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
       }
     }
     if (need > 0 && (await seatsTaken(db, x.org.id, now)) + need > Number(x.org.seats)) return c.json({ error: `Undoing this needs ${need} more ${need === 1 ? "seat" : "seats"}. Add seats in Licenses first.` }, 409);
+    // Only the fields the change touched go back.
     for (const s of before) {
       if (s.kind === "person") {
-        await db.run(`UPDATE org_members SET role = ?, status = ?, department = ?, workspaces = ?, deactivated_at = ?, added = COALESCE(?, added), removed = COALESCE(?, removed), custom_role = CASE WHEN ? THEN ? ELSE custom_role END WHERE org_id = ? AND user_id = ?`, [s.role, s.status, s.department, s.workspaces, s.deactivated_at, s.added ?? null, s.removed ?? null, s.custom_role !== undefined ? 1 : 0, s.custom_role ?? null, x.org.id, s.userId]);
+        const where = [x.org.id, s.userId];
+        if (action === "role") await db.run(`UPDATE org_members SET role = ?, added = COALESCE(?, added), removed = COALESCE(?, removed), custom_role = CASE WHEN ? THEN ? ELSE custom_role END WHERE org_id = ? AND user_id = ?`, [s.role, s.added ?? null, s.removed ?? null, s.custom_role !== undefined ? 1 : 0, s.custom_role ?? null, ...where]);
+        else if (action === "department") await db.run(`UPDATE org_members SET department = ? WHERE org_id = ? AND user_id = ?`, [s.department, ...where]);
+        else if (action === "workspace") await db.run(`UPDATE org_members SET workspaces = ? WHERE org_id = ? AND user_id = ?`, [s.workspaces, ...where]);
+        else if (action === "deactivate" || action === "reactivate") await db.run(`UPDATE org_members SET status = ?, deactivated_at = ? WHERE org_id = ? AND user_id = ?`, [s.status, s.deactivated_at, ...where]);
         await syncAccess(db, x.org.id, s.userId);
       } else {
-        await db.run(`UPDATE org_invites SET role = ?, department = ?, workspace_id = ?, revoked_at = ?, added = COALESCE(?, added) WHERE id = ? AND accepted_by IS NULL`, [s.role, s.department, s.workspace_id, s.revoked_at, s.added ?? null, s.id]);
+        if (action === "role") await db.run(`UPDATE org_invites SET role = ?, added = COALESCE(?, added) WHERE id = ? AND accepted_by IS NULL`, [s.role, s.added ?? null, s.id]);
+        else if (action === "department") await db.run(`UPDATE org_invites SET department = ? WHERE id = ? AND accepted_by IS NULL`, [s.department, s.id]);
+        else if (action === "workspace") await db.run(`UPDATE org_invites SET workspace_id = ? WHERE id = ? AND accepted_by IS NULL`, [s.workspace_id, s.id]);
+        else if (action === "cancel") await db.run(`UPDATE org_invites SET revoked_at = ? WHERE id = ? AND accepted_by IS NULL`, [s.revoked_at, s.id]);
       }
     }
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batch.id]);
-    await audit(db, now, x.org.id, who(user), "people.undo", `${before.length} ${before.length === 1 ? "person" : "people"}`, { undid: batch.action });
-    return c.json({ ok: true, restored: before.length });
+    await audit(db, now, x.org.id, who(user), "people.undo", `${before.length} ${before.length === 1 ? "person" : "people"}`, { undid: batch.action, ...(skipped.length ? { skipped: skipped.length } : {}) });
+    return c.json({ ok: true, restored: before.length, ...(skipped.length ? { skipped } : {}) });
   });
 
   // One person: profile, plans they made in the company, signed-in devices, recent activity.

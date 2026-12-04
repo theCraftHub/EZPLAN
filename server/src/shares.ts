@@ -43,9 +43,11 @@ async function mayShare(db: Db, a: NonNullable<Access>, user: User): Promise<str
   if (!a.canShare) return "Only people in this plan's workspace can share it.";
   const company = await companyOf(db, a.workspace_id);
   if (!company) return null;
-  // Holders of share.links (Owners, Super Admins, Admins by default) may always; others follow the rules.
+  // Share links need share.links here, and the company's rules on top ("admins": plans.manageAll here).
   const mine = await permissionsOf(db, company.orgId, user.id);
-  const admin = hasPermission(mine, "share.links");
+  const here = { workspaces: [a.workspace_id] };
+  if (!hasPermission(mine, "share.links", here)) return "Your role can't make share links.";
+  const admin = hasPermission(mine, "plans.manageAll", here);
   if (company.rules.outsideInvites === "admins" && !admin) return `${company.name} only lets Owners and Admins make share links.`;
   if (company.rules.outsideInvites === "managers" && !admin && a.ws_role !== "manager") return `${company.name} only lets managers make share links.`;
   return null;

@@ -72,11 +72,11 @@ export const ROLE_DEFAULTS: Record<RoleKey, PermissionKey[]> = {
   finance_admin: [...inGroup("Finance"), "ai.spending", "plans.seeAll", "plans.request", "ai.use"],
   security_admin: [...inGroup("Security"), "people.offboard", "plans.request", "ai.use"],
   pmo: ["plans.seeAll", "plans.master", "plans.create", "plans.approve", "finance.time", "ai.use"],
-  dept_admin: [...inGroup("People"), ...inGroup("Plans").filter((k) => k !== "plans.manageAll"), "grant.management", "ai.use"],
+  dept_admin: [...inGroup("People", "Plans", "Sharing"), "grant.management", "ai.use"],
   helpdesk: ["support.inbox", "security.sessions", "people.invite", "plans.request", "ai.use"],
   auditor: ["security.audit", "plans.seeAll", "plans.request", "ai.use"],
-  member: ["plans.request", "share.outside", "share.download", "ai.use"],
-  guest: [],
+  member: ["plans.request", "share.outside", "share.links", "share.download", "ai.use"],
+  guest: ["share.download"],
 };
 
 /**
@@ -97,6 +97,14 @@ export const ROLE_WORKSPACES: Record<RoleKey, "manageAll" | "manageOwn" | "editO
 
 /** Roles anyone who may invite or edit people can give: their defaults are the baseline, not a grant. */
 export const BASELINE_ROLES: readonly RoleKey[] = ["member", "guest"];
+/** The baseline roles' permissions: holding only these doesn't make someone "more powerful". */
+export const BASELINE_PERMISSIONS: ReadonlySet<PermissionKey> = new Set(BASELINE_ROLES.flatMap((r) => ROLE_DEFAULTS[r]));
+
+/** Permissions a department limit applies to (the rest are company-wide either way). */
+export const DEPARTMENT_SCOPED: ReadonlySet<PermissionKey> = new Set(inGroup("People", "Plans", "Sharing"));
+
+/** Whether a role (or custom role) limits its holder to their department. */
+export const limitedBy = (role: RoleKey, custom?: CustomRoleDef | null) => (custom ? custom.limited : !!ROLE_LIMITS[role]?.department);
 
 /** Holding any of these (rather than only member-level ones) opens the admin console. */
 const MEMBER_LEVEL: ReadonlySet<PermissionKey> = new Set<PermissionKey>(["plans.request", "plans.create", "plans.master", "share.outside", "share.links", "share.download", "ai.use"]);
@@ -106,9 +114,11 @@ export interface CustomRoleDef { permissions: readonly string[]; limited: boolea
 
 /** Role defaults (or the custom role's bundle), plus added, minus removed. `own` follows the role only. */
 export function effectivePermissions(p: { role: RoleKey; added?: readonly string[]; removed?: readonly string[]; custom?: CustomRoleDef | null }): Set<PermissionKey> {
-  const base = p.custom ? p.custom.permissions.filter(isPermissionKey) : ROLE_DEFAULTS[p.role] ?? [];
+  // Guests hold only their role's defaults: they can't be given more or a custom role.
+  const guest = p.role === "guest";
+  const base = p.custom && !guest ? p.custom.permissions.filter(isPermissionKey) : ROLE_DEFAULTS[p.role] ?? [];
   const set = new Set<PermissionKey>(base.filter((k) => k !== "own"));
-  for (const k of p.added ?? []) if (isPermissionKey(k) && k !== "own") set.add(k);
+  if (!guest) for (const k of p.added ?? []) if (isPermissionKey(k) && k !== "own") set.add(k);
   for (const k of p.removed ?? []) if (isPermissionKey(k) && k !== "own") set.delete(k);
   if (p.role === "owner") { set.add("own"); set.add("grant.any"); } // the Owner always keeps both
   return set;

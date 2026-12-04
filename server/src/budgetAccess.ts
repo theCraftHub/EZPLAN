@@ -77,18 +77,20 @@ const MAX_DEPARTMENTS = 200;
 function readGrants(b: unknown): { userIds: string[]; departments: string[] } | null {
   const g = (b as { grants?: { users?: unknown; departments?: unknown } } | null)?.grants;
   if (!g || !Array.isArray(g.users) || !Array.isArray(g.departments)) return null;
-  const userIds: string[] = [];
+  // Hard cap on what's read at all; the route checks the deduplicated counts against its limits.
+  if (g.users.length > MAX_USERS * 2 || g.departments.length > MAX_DEPARTMENTS * 2) return null;
+  const userIds = new Set<string>();
   for (const u of g.users as unknown[]) {
     const id = typeof u === "string" ? u : u && typeof u === "object" ? (u as { id?: unknown }).id : undefined;
     if (typeof id !== "string" || !id || id.length > 100) return null;
-    if (!userIds.includes(id)) userIds.push(id);
+    userIds.add(id);
   }
   const departments: string[] = [];
   for (const dep of g.departments as unknown[]) {
     if (typeof dep !== "string" || !tidyDept(dep) || dep.length > 100) return null;
     departments.push(tidyDept(dep));
   }
-  return { userIds, departments };
+  return { userIds: [...userIds], departments };
 }
 
 export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User } }>, d: BudgetAccessDeps) {

@@ -13,6 +13,8 @@ const DEPT = "u-pd|Dee Dept|dee@perm.test"; // Department admin of the first wor
 const MEM = "u-pm|Mo Member|mo@perm.test"; // first workspace
 const YARD = "u-py|Yas Yard|yas@perm.test"; // Member in the Yard workspace
 const AUD = "u-pu|Uli Audit|uli@perm.test";
+const SEC = "u-pc|Cy Secure|cy@perm.test"; // Security Admin
+const GUEST = "u-pg|Gus Guest|gus@outside.test";
 const PLAN = "---\nrakuplan: 1\ntitle: Perm plan\n---\n## P1: Work\n- [ ] T1: Do (1d)";
 
 export function permissionsContract(hostName: string, factory: HostFactory) {
@@ -34,10 +36,11 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       const people = [
         { email: "sue@perm.test", role: "super_admin" }, { email: "al@perm.test", role: "admin" }, { email: "dee@perm.test", role: "dept_admin", workspaceId: ws },
         { email: "mo@perm.test", role: "member", workspaceId: ws }, { email: "yas@perm.test", role: "member", workspaceId: yard }, { email: "uli@perm.test", role: "auditor" },
+        { email: "cy@perm.test", role: "security_admin" }, { email: "gus@outside.test", role: "guest" },
       ];
       const sent = await req("POST", `/api/orgs/${org}/invites`, { people }, OWNER);
       expect(sent.status).toBe(201);
-      for (const [i, u] of [SUPER, ADMIN, DEPT, MEM, YARD, AUD].entries()) {
+      for (const [i, u] of [SUPER, ADMIN, DEPT, MEM, YARD, AUD, SEC, GUEST].entries()) {
         expect((await req("POST", `/api/join/${(sent.body.invited[i].link as string).split("/join/")[1]}/accept`, {}, u)).status).toBe(200);
       }
       plan = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN }, OWNER)).body.id;
@@ -66,10 +69,10 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect((await perms("u-pm", { removed: ["share.download"] }, ADMIN)).status).toBe(200);
       const refused = await get(`/api/plans/${plan}/export`, MEM);
       expect([refused.status, refused.body.error]).toEqual([403, "Your role can't download plan files."]);
-      expect((await perms("u-pm", { removed: [], added: ["share.links"] }, ADMIN)).body.changes).toEqual({ added: ["share.links", "share.download"], removed: [] });
+      expect((await perms("u-pm", { removed: [], added: ["data.export"] }, ADMIN)).body.changes).toEqual({ added: ["share.download", "data.export"], removed: [] });
       expect((await get(`/api/plans/${plan}/export`, MEM)).status).toBe(200);
       const log = (await get(`/api/orgs/${org}/audit?action=permissions.changed`, OWNER)).body.items as { actor: string; target: string; detail: Record<string, unknown> }[];
-      expect(log[0]).toMatchObject({ actor: "Al Admin", target: "mo@perm.test", detail: { added: ["share.links", "share.download"], removed: [] } });
+      expect(log[0]).toMatchObject({ actor: "Al Admin", target: "mo@perm.test", detail: { added: ["share.download", "data.export"], removed: [] } });
       expect(log[1]!.detail).toEqual({ added: [], removed: ["share.download"] });
       expect((await perms("u-pm", { added: ["not.a.permission"] }, ADMIN)).status).toBe(400);
     });
@@ -81,7 +84,7 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
         expect([k, r.status]).toEqual([k, 403]);
       }
       expect((await perms("u-pa", { role: "finance_admin" }, ADMIN)).status).toBe(403); // not even themselves
-      expect((await perms("u-ps", { role: "member" }, ADMIN)).body.error).toBe("You can't make someone Member."); // that takes away grant.any
+      expect((await perms("u-ps", { role: "member" }, ADMIN)).body.error).toBe("They hold permissions you can't give."); // never someone more powerful
       // Super Admin: anything, themselves included (audited), but never ownership.
       expect((await perms("u-ps", { added: ["finance.wages"] }, SUPER)).status).toBe(200);
       expect((await get(`/api/orgs/${org}`, SUPER)).body.can.wages).toBe(true);
@@ -89,7 +92,7 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect((await perms("u-pm", { added: ["own"] }, SUPER)).body.error).toMatch(/transfer/); // never given
       expect((await perms("u-pa", { role: "owner" }, SUPER)).body.error).toMatch(/transfer/);
       // Only the Owner changes the Owner; the Owner always keeps ownership and Grant any permission.
-      expect((await perms("u-po", { removed: ["share.links"] }, SUPER)).body.error).toBe("Only the Owner can change the Owner's permissions.");
+      expect((await perms("u-po", { removed: ["share.links"] }, SUPER)).body.error).toBe("Only an Owner can change an Owner.");
       expect((await perms("u-po", { removed: ["share.links"] }, OWNER)).status).toBe(200);
       expect((await perms("u-po", { removed: ["share.links", "grant.any"] }, OWNER)).body.error).toBe("The Owner always keeps Grant any permission.");
       expect((await perms("u-po", { role: "member" }, OWNER)).body.error).toMatch(/transfer/);
@@ -123,14 +126,31 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect(actions).toEqual(expect.arrayContaining(["role.created", "role.changed", "role.deleted"]));
     });
 
-    it("department-limited holders act only within their department", async () => {
-      expect((await perms("u-pm", { added: ["plans.approve", "plans.master"] }, DEPT)).status).toBe(200); // same workspace, management they hold
+    it("department-limited holders act only within their department, and only give department-limited access", async () => {
+      // Mo is a plain Member (company-wide): giving them more would reach the whole company.
+      const wide = await perms("u-pm", { added: ["plans.approve"] }, DEPT);
+      expect([wide.status, wide.body.error]).toEqual([403, "You can only give access limited to your department."]);
       const yas = await perms("u-py", { added: ["plans.master"] }, DEPT);
       expect([yas.status, yas.body.error]).toEqual([403, "Outside your department's workspaces."]);
-      expect((await perms("u-pm", { added: ["plans.approve", "plans.master", "share.links"] }, DEPT)).status).toBe(403); // Sharing isn't theirs to give
       expect((await req("POST", `/api/orgs/${org}/workspaces`, { name: "Dee's own" }, DEPT)).status).toBe(403); // company-wide, not a department's
-      const inv = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "new@perm.test", workspaceId: yard }, { email: "new2@perm.test", workspaceId: ws }], dryRun: true }, DEPT);
-      expect(inv.body.rows.map((r: { problem?: string }) => r.problem ?? "ok")).toEqual(["Outside your department's workspaces.", "ok"]);
+      const inv = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "new@perm.test", workspaceId: yard }, { email: "new2@perm.test", workspaceId: ws }, { email: "new3@perm.test", workspaceId: ws, added: ["plans.approve"] }], dryRun: true }, DEPT);
+      expect(inv.body.rows.map((r: { problem?: string }) => r.problem ?? "ok")).toEqual(["Outside your department's workspaces.", "ok", "You can only give access limited to your department."]);
+      // Their custom roles are always limited; giving one to someone in their department works.
+      const role = await req("POST", `/api/orgs/${org}/roles`, { name: "Site planner", permissions: ["plans.approve", "plans.master"], limited: false }, DEPT);
+      expect(role.body).toMatchObject({ limited: true });
+      expect((await req("POST", `/api/orgs/${org}/roles`, { name: "Credits", permissions: ["ai.credits"] }, DEPT)).status).toBe(403); // not department-scoped
+      expect((await perms("u-pm", { customRole: role.body.id }, DEPT)).status).toBe(200);
+      expect((await perms("u-pm", { customRole: null }, DEPT)).status).toBe(200);
+      // Roles outside their reach: a company-wide one, and a limited one held by someone in another workspace.
+      const wideRole = (await req("POST", `/api/orgs/${org}/roles`, { name: "Wide", permissions: ["plans.approve"] }, ADMIN)).body.id as string;
+      expect((await req("PUT", `/api/orgs/${org}/roles/${wideRole}`, { permissions: ["plans.master"] }, DEPT)).body.error).toBe("That role isn't limited to a department.");
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${wideRole}`, undefined, DEPT)).status).toBe(403);
+      const yardRole = (await req("POST", `/api/orgs/${org}/roles`, { name: "Yard planner", permissions: ["plans.approve", "plans.request", "ai.use"], limited: true }, OWNER)).body.id as string;
+      expect((await perms("u-py", { customRole: yardRole }, OWNER)).status).toBe(200);
+      const out = await req("PUT", `/api/orgs/${org}/roles/${yardRole}`, { permissions: ["plans.approve", "plans.master", "plans.request", "ai.use"] }, DEPT);
+      expect([out.status, out.body.error]).toEqual([403, "Yas Yard: Outside your department's workspaces."]);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${yardRole}`, undefined, DEPT)).status).toBe(403);
+      expect((await perms("u-py", { customRole: null }, OWNER)).status).toBe(200);
     });
 
     it("invites carry extra permissions, within what the inviter may grant", async () => {
@@ -140,6 +160,55 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       await req("POST", `/api/join/${(sent.body.invited[0].link as string).split("/join/")[1]}/accept`, {}, "u-pf|Fin Person|fin@perm.test");
       const p = ((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; added: string[] }[]).find((x) => x.id === "u-pf");
       expect(p!.added).toEqual(["finance.time"]);
+    });
+
+    it("escalation: a stored role hidden behind a custom role counts as granted (setting it, and removing the custom role)", async () => {
+      const c = (await req("POST", `/api/orgs/${org}/roles`, { name: "Cover", permissions: ["plans.request", "share.download", "ai.use"] }, ADMIN)).body.id as string;
+      // Admin on themselves: refused before anything else (an Admin can't act on someone holding grant.management).
+      expect((await perms("u-pa", { role: "super_admin", customRole: c }, ADMIN)).status).toBe(403);
+      // On a Member they can reach: the new role's defaults count, even with the custom role on top.
+      const masked = await perms("u-pm", { role: "super_admin", customRole: c }, ADMIN);
+      expect([masked.status, masked.body.error]).toEqual([403, "You can't make someone Super admin."]);
+      // The Owner may; then the Admin removing the custom role would give Mo Super Admin's defaults: refused.
+      expect((await perms("u-pm", { role: "finance_admin", customRole: c }, OWNER)).status).toBe(200);
+      const del = await req("DELETE", `/api/orgs/${org}/roles/${c}`, undefined, ADMIN);
+      expect([del.status, del.body.error]).toEqual([403, 'Mo Member: You can\'t give "See and set wages and department rates".']);
+      expect((await req("PUT", `/api/orgs/${org}/roles/${c}`, { permissions: ["plans.request", "ai.use"] }, ADMIN)).status).toBe(200); // a loss they may give
+      expect((await perms("u-pm", { role: "member", customRole: null, added: [], removed: [] }, OWNER)).status).toBe(200);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${c}`, undefined, ADMIN)).status).toBe(200);
+      expect((await req("PUT", `/api/orgs/${org}/roles/${(await req("POST", `/api/orgs/${org}/roles`, { name: "Temp", permissions: ["ai.use"] }, ADMIN)).body.id}`, { name: "super admin" }, ADMIN)).status).toBe(409); // built-in name
+    });
+
+    it("escalation: a role the Owner holds can only be changed or removed by the Owner", async () => {
+      const r = (await req("POST", `/api/orgs/${org}/roles`, { name: "Owner extras", permissions: ["plans.request", "ai.use"] }, SUPER)).body.id as string;
+      expect((await perms("u-po", { customRole: r }, OWNER)).status).toBe(200);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${r}`, undefined, SUPER)).body.error).toBe("Pat Owner: Only an Owner can change an Owner.");
+      expect((await req("PUT", `/api/orgs/${org}/roles/${r}`, { permissions: ["ai.use"] }, SUPER)).status).toBe(403);
+      expect((await perms("u-po", { customRole: null }, OWNER)).status).toBe(200);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${r}`, undefined, SUPER)).status).toBe(200);
+    });
+
+    it("escalation: undo re-checks the grant rules for each person", async () => {
+      const made = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "role", value: "finance_admin", ids: ["u-pm"] }, SUPER);
+      expect(made.body.changes).toHaveLength(1);
+      const undo = await req("POST", `/api/orgs/${org}/undo/${made.body.undoId}`, {}, ADMIN);
+      expect(undo.body).toMatchObject({ ok: true, restored: 0, skipped: [{ id: "u-pm", reason: "They hold permissions you can't give." }] });
+      expect(((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; role: string }[]).find((p) => p.id === "u-pm")!.role).toBe("finance_admin");
+      expect((await perms("u-pm", { role: "member" }, OWNER)).status).toBe(200);
+    });
+
+    it("escalation: Guests hold only their defaults; Security Admins can't act on Super Admins; the last grant.any holder keeps it", async () => {
+      expect((await perms("u-pg", { added: ["plans.seeAll"] }, OWNER)).body.error).toBe("Guests can't be given other permissions or custom roles.");
+      const guestInvite = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "g2@other.test", role: "guest", added: ["plans.seeAll"] }], dryRun: true }, OWNER);
+      expect(guestInvite.body.rows[0].problem).toBe("Guests can't be given other permissions or custom roles.");
+      const sec = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "deactivate", ids: ["u-ps", "u-pm"], dryRun: true }, SEC);
+      expect(sec.body.skipped).toEqual([expect.objectContaining({ id: "u-ps", reason: "They hold permissions you can't give." })]);
+      expect(sec.body.changes.map((c: { id: string }) => c.id)).toEqual(["u-pm"]); // a Member, yes
+      // With the Owner gone (deactivated), the Super Admin is the last one who may grant anything.
+      await host.sql!(`UPDATE org_members SET status = 'deactivated' WHERE org_id = ? AND user_id = 'u-po'`, [org]);
+      const last = await perms("u-ps", { removed: ["grant.any"] }, SUPER);
+      await host.sql!(`UPDATE org_members SET status = 'active' WHERE org_id = ? AND user_id = 'u-po'`, [org]);
+      expect([last.status, last.body.error]).toEqual([403, "Someone in the company must keep Grant any permission."]);
     });
 
     it("people who were in the company before keep what they could do (old role names map)", async () => {
@@ -152,8 +221,20 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect((await get(`/api/plans/${plan}`, "u-pl|Lee Legacy|lee@perm.test")).body.role).toBe("manager");
     });
 
+    it("ownership moves only by transfer: the Owner picks an active member; the old Owner becomes Super Admin", async () => {
+      expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pa" }, SUPER)).status).toBe(403);
+      expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pg" }, OWNER)).status).toBe(400); // a Guest
+      const dry = await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pa", dryRun: true }, OWNER);
+      expect(dry.body).toMatchObject({ dryRun: true, from: { id: "u-po", role: "super_admin" }, to: { id: "u-pa", role: "owner" } });
+      expect((await get(`/api/orgs/${org}`, OWNER)).body.role).toBe("owner"); // the preview changed nothing
+      expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pa" }, OWNER)).status).toBe(200);
+      expect([(await get(`/api/orgs/${org}`, ADMIN)).body.role, (await get(`/api/orgs/${org}`, OWNER)).body.role]).toEqual(["owner", "super_admin"]);
+      expect((await get(`/api/orgs/${org}`, ADMIN)).body.can.seats).toBe(true);
+      expect(((await get(`/api/orgs/${org}/audit?action=ownership.transferred`, ADMIN)).body.items as { target: string }[])[0]!.target).toBe("al@perm.test");
+    });
+
     it("audit lines for permission changes hold keys and names, never amounts", async () => {
-      const items = (await get(`/api/orgs/${org}/audit`, OWNER)).body.items as { action: string; detail: Record<string, unknown> }[];
+      const items = (await get(`/api/orgs/${org}/audit`, ADMIN)).body.items as { action: string; detail: Record<string, unknown> }[];
       const perm = items.filter((i) => i.action === "permissions.changed");
       expect(perm.length).toBeGreaterThanOrEqual(6);
       for (const i of perm) expect(JSON.stringify(i.detail)).not.toMatch(/\d/);

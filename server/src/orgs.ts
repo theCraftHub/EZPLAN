@@ -470,7 +470,8 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const invited = [];
     for (const r of check.rows.filter((r) => r.ok)) invited.push({ ...(await createInvite(db, d, x.org, user, r, d.email)), name: r.name, role: r.role });
     const now = clock.now();
-    if (invited.length) await audit(db, now, x.org.id, actor(user), "people.invited", `${invited.length} ${invited.length === 1 ? "person" : "people"}`, { emails: invited.map((l) => l.email) });
+    const extra = check.rows.filter((r) => r.ok && r.added.length).map((r) => ({ email: r.email, added: r.added }));
+    if (invited.length) await audit(db, now, x.org.id, actor(user), "people.invited", `${invited.length} ${invited.length === 1 ? "person" : "people"}`, { emails: invited.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}) });
     await db.run(`UPDATE organizations SET onboarding = ? WHERE id = ?`, [JSON.stringify({ ...ob, step: "live", done: true, liveAt: now }), x.org.id]);
     await audit(db, now, x.org.id, actor(user), "org.live", x.org.name, { invited: invited.length, skipped: skipped.length, rules: rulesOf(x.org.settings).preset });
     return c.json({ invited, skipped }, 201);
