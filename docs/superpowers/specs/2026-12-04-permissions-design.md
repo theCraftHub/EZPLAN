@@ -37,7 +37,8 @@ management, and plan creation that can go through requests and approval.
 
 ## Permissions
 Each has a key, a plain name and a group. Scope: company-wide, except where a role limits it to the
-person's own department (Department admin; custom roles may also be "limited to their department").
+person's own department (a Department admin's department is the set of company workspaces they belong
+to, as today) (Department admin; custom roles may also be "limited to their department").
 
 | Group | Key | Plain name |
 |---|---|---|
@@ -89,7 +90,7 @@ Finance permissions and `grant.*` are grantable only by `grant.any` holders. `ow
 | Finance Admin | all Finance, `ai.spending`, `plans.seeAll`, `plans.request`, `ai.use` |
 | Security Admin | `security.*`, `people.offboard`, `plans.request`, `ai.use` |
 | PMO | `plans.seeAll`, `plans.master`, `plans.create`, `plans.approve`, `finance.time`, `ai.use` |
-| Department admin | People and Plans (not `plans.manageAll`), limited to their department; `grant.management`; `ai.use` |
+| Department admin | People, Plans (incl. `plans.manageAll`) and Sharing, limited to their department; `grant.management`; `ai.use` |
 | Helpdesk | `support.inbox`, `security.sessions`, `people.invite` (resend only), `plans.request`, `ai.use` |
 | Auditor | `security.audit`, `plans.seeAll`, `plans.request`, `ai.use` |
 | Member | `plans.request`, `share.outside`, `share.download`, `ai.use` |
