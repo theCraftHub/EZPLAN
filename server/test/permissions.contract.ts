@@ -221,6 +221,57 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect((await get(`/api/plans/${plan}`, "u-pl|Lee Legacy|lee@perm.test")).body.role).toBe("manager");
     });
 
+    it("escalation: a Department admin can't move people (or restore them by undo) out of their department", async () => {
+      const x = (await req("POST", `/api/orgs/${org}/roles`, { name: "Site lead", permissions: ["people.edit", "plans.manageAll", "plans.approve", "share.outside"] }, DEPT)).body.id as string;
+      expect((await perms("u-pm", { customRole: x }, DEPT)).status).toBe(200);
+      const moved = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "workspace", value: yard, ids: ["u-pm"], dryRun: true }, DEPT);
+      expect(moved.body.skipped).toEqual([expect.objectContaining({ id: "u-pm", reason: "Outside your department's workspaces." })]);
+      expect((await perms("u-pm", { customRole: null }, DEPT)).status).toBe(200);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${x}`, undefined, DEPT)).status).toBe(200);
+      // The Owner moves Yas into Dee's workspace; Dee undoing it would put Yas back in Yard: skipped.
+      const ownerMove = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "workspace", value: ws, ids: ["u-py"] }, OWNER);
+      const undo = await req("POST", `/api/orgs/${org}/undo/${ownerMove.body.undoId}`, {}, DEPT);
+      expect(undo.body).toMatchObject({ restored: 0, skipped: [{ id: "u-py", reason: "Outside your department's workspaces." }] });
+      expect((await req("POST", `/api/orgs/${org}/undo/${ownerMove.body.undoId}`, {}, OWNER)).body).toMatchObject({ ok: true, restored: 1 });
+    });
+
+    it("escalation: offboarding someone already deactivated has the same limits", async () => {
+      const off = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "deactivate", ids: ["u-ps"] }, OWNER);
+      expect(off.body.changes).toHaveLength(1);
+      expect((await req("POST", `/api/orgs/${org}/offboard/u-ps`, { dryRun: true }, SEC)).body.error).toBe("They hold permissions you can't give.");
+      expect((await req("POST", `/api/orgs/${org}/offboard/u-ps`, { dryRun: true }, DEPT)).status).toBe(403);
+      await host.sql!(`UPDATE org_members SET status = 'deactivated' WHERE org_id = ? AND user_id = 'u-po'`, [org]);
+      const owner = await req("POST", `/api/orgs/${org}/offboard/u-po`, { dryRun: true }, ADMIN);
+      await host.sql!(`UPDATE org_members SET status = 'active' WHERE org_id = ? AND user_id = 'u-po'`, [org]);
+      expect(owner.body.error).toBe("Only an Owner can change an Owner.");
+      expect((await req("POST", `/api/orgs/${org}/undo/${off.body.undoId}`, {}, OWNER)).body).toMatchObject({ ok: true, restored: 1 });
+    });
+
+    it("escalation: undoing a cancelled invite re-checks what it carries; plan owners named within the department", async () => {
+      const sent = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "extra@perm.test", workspaceId: ws, added: ["plans.approve"] }] }, OWNER);
+      expect(sent.status).toBe(201);
+      const inviteId = ((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; email: string }[]).find((p) => p.email === "extra@perm.test")!.id;
+      const cancel = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "cancel", ids: [inviteId] }, OWNER);
+      const undo = await req("POST", `/api/orgs/${org}/undo/${cancel.body.undoId}`, {}, DEPT);
+      expect(undo.body).toMatchObject({ restored: 0, skipped: [{ id: inviteId, reason: "You can only give access limited to your department." }] });
+      // Changing a plan's owner: a Department admin may only name someone in their department.
+      const outside = await req("POST", `/api/orgs/${org}/plans/${plan}/owner`, { userId: "u-py" }, DEPT);
+      expect(outside.status).toBe(400);
+      expect((await get(`/api/orgs/${org}/orphans`, DEPT)).status).toBe(200);
+    });
+
+    it("changing someone to Guest clears what was added (bulk and per person)", async () => {
+      expect((await perms("u-pm", { added: ["data.export"] }, OWNER)).status).toBe(200);
+      const bulk = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "role", value: "guest", ids: ["u-pm"] }, OWNER);
+      expect([bulk.body.changes.length, bulk.body.skipped.length]).toEqual([1, 0]);
+      expect((await perms("u-pm", { role: "member", added: ["data.export"] }, OWNER)).status).toBe(200);
+      const put = await perms("u-pm", { role: "guest" }, OWNER);
+      expect([put.status, put.body.permissions]).toEqual([200, ["share.download"]]);
+      expect((await perms("u-pm", { role: "member" }, OWNER)).status).toBe(200);
+      const p = ((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; added: string[] }[]).find((x) => x.id === "u-pm")!;
+      expect(p.added).toEqual([]);
+    });
+
     it("ownership moves only by transfer: the Owner picks an active member; the old Owner becomes Super Admin", async () => {
       expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pa" }, SUPER)).status).toBe(403);
       expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pg" }, OWNER)).status).toBe(400); // a Guest

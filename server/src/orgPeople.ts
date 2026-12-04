@@ -12,7 +12,7 @@ import { endAllSessions, randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
 import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
 import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
-import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, type Perms } from "./permissions";
+import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
 
 export const UNDO_HOURS = 24;
 export const INACTIVE_DAYS = 60;
@@ -131,7 +131,7 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
         const cur = perms.get(p.id);
         const cant = p.kind === "invite" || !cur
           ? assignProblem(actorP, to, p.added.filter(isPermissionKey))
-          : await changeProblem(db, orgId, { ...actorP, userId: actor.id }, { userId: p.id, role: p.role, set: cur.set, workspaces: p.workspaces }, { role: to, custom: null, added: cur.added, removed: cur.removed });
+          : await changeProblem(db, orgId, { ...actorP, userId: actor.id }, { userId: p.id, role: p.role, set: cur.set, workspaces: p.workspaces }, { role: to, custom: null, added: to === "guest" ? [] : cur.added, removed: to === "guest" ? [] : cur.removed });
         if (cant) { skip(cant); continue; }
         if (holds(p).has("own") && owners.length - touched.filter((t) => holds(t).has("own")).length <= 1) { skip("The company needs at least one Owner."); continue; }
         if (!p.seat && usesSeat(to) && p.status !== "deactivated" && p.status !== "expired") {
@@ -150,6 +150,8 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
       }
       case "workspace": {
         if (!value || !wsNames.has(value)) { skip("Choose one of the company's workspaces."); continue; }
+        // A department-limited holder can't move people (and what they hold) out of their department.
+        if (!withinDepartment(actorP, [value])) { skip("Outside your department's workspaces."); continue; }
         if (p.workspaces.length === 1 && p.workspaces[0] === value) { skip(`Already in ${wsNames.get(value)}.`); continue; }
         change(p.workspaces.map((w) => wsNames.get(w) ?? "?").join(", ") || "No workspace", wsNames.get(value)!);
         break;
@@ -304,12 +306,16 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
           const custom = customRow ? { id: customRow.id, name: customRow.name, permissions: list(customRow.permissions).filter(isPermissionKey), limited: Number(customRow.limited) === 1 } : null;
           problem = await changeProblem(db, x.org.id, { ...x.p, userId: user.id }, { userId: s.userId, role: cur.role, set: cur.set, workspaces: cur.workspaces },
             { role: s.role, custom, added: s.added === undefined ? cur.added : list(s.added).filter(isPermissionKey), removed: s.removed === undefined ? cur.removed : list(s.removed).filter(isPermissionKey) });
-        } else problem = actOnProblem(x.p, need0.key, cur, need0.resend ? { resend: true } : undefined);
+        } else problem = actOnProblem(x.p, need0.key, cur, need0.resend ? { resend: true } : undefined)
+          ?? (action === "workspace" && !withinDepartment(x.p, list(s.workspaces)) ? "Outside your department's workspaces." : null);
       } else {
         const inv = await db.first<{ role: OrgRole; added: string; workspace_id: string | null }>(`SELECT role, added, workspace_id FROM org_invites WHERE id = ?`, [s.id]);
         if (!inv) { skipped.push({ id: `invite:${s.id}`, reason: "That invite is gone." }); continue; }
         problem = actOnProblem(x.p, need0.key, { workspaces: inv.workspace_id ? [inv.workspace_id] : [], set: effectivePermissions({ role: inv.role, added: list(inv.added) }) }, need0.resend ? { resend: true } : undefined)
-          ?? (action === "role" ? assignProblem(x.p, s.role, list(s.added).filter(isPermissionKey)) : null);
+          // Re-issuing or changing an invite gives what it carries: the same rules as inviting.
+          ?? (action === "role" ? assignProblem(x.p, s.role, list(s.added).filter(isPermissionKey))
+            : action === "cancel" ? assignProblem(x.p, inv.role, list(inv.added).filter(isPermissionKey))
+            : action === "workspace" && !withinDepartment(x.p, s.workspace_id ? [s.workspace_id] : []) ? "Outside your department's workspaces." : null);
       }
       if (problem) skipped.push({ id: s.kind === "person" ? s.userId : `invite:${s.id}`, reason: problem });
       else before.push(s);
@@ -345,6 +351,8 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
         else if (action === "cancel") await db.run(`UPDATE org_invites SET revoked_at = ? WHERE id = ? AND accepted_by IS NULL`, [s.revoked_at, s.id]);
       }
     }
+    // Nothing could go back: leave it for someone who may (within the 24 hours).
+    if (!before.length) return c.json({ ok: true, restored: 0, skipped });
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batch.id]);
     await audit(db, now, x.org.id, who(user), "people.undo", `${before.length} ${before.length === 1 ? "person" : "people"}`, { undid: batch.action, ...(skipped.length ? { skipped: skipped.length } : {}) });
     return c.json({ ok: true, restored: before.length, ...(skipped.length ? { skipped } : {}) });

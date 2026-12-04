@@ -111,6 +111,9 @@ export function grantProblem(actor: Perms, before: ReadonlySet<PermissionKey>, a
 }
 const nameOf = (k: PermissionKey) => PERMISSIONS.find((p) => p.key === k)!.name;
 
+/** Whether a department-limited holder may put someone in (or name someone from) these workspaces: all must be theirs. */
+export const withinDepartment = (actor: Perms, workspaces: readonly string[]) => !actor.limitedToDepartment || (workspaces.length > 0 && workspaces.every((w) => actor.workspaces.includes(w)));
+
 /** Whether a person can open the admin console at all. */
 export const opensConsoleFor = (p: Perms | null) => !!p && opensConsole(p.set);
 
@@ -258,7 +261,9 @@ export function registerPermissionRoutes(app: Hono<{ Variables: { user: User } }
     if (!added || !removed) return c.json({ error: "Send permissions by their keys." }, 400);
     if (role === "guest" && ((b.added !== undefined && added.length) || (typeof b.customRole === "string"))) return c.json({ error: "Guests can't be given other permissions or custom roles." }, 400);
     let custom: Next["custom"] = target.customRole ? customOf((await db.first<CustomRow>(`SELECT id, name, permissions, limited FROM org_roles WHERE id = ?`, [target.customRole.id]))!) : null;
-    if (b.customRole !== undefined) {
+    // Becoming a Guest clears any added and removed permissions and custom role.
+    if (role === "guest") { added.length = 0; removed.length = 0; custom = null; }
+    else if (b.customRole !== undefined) {
       if (b.customRole === null) custom = null;
       else {
         const r = typeof b.customRole === "string" ? await db.first<CustomRow>(`SELECT id, name, permissions, limited FROM org_roles WHERE id = ? AND org_id = ?`, [b.customRole, x.org.id]) : null;

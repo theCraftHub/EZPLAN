@@ -12,7 +12,7 @@ import { endAllSessions } from "./sessions";
 import { notify } from "./notify";
 import { loadRoom } from "./room";
 import { audit, RULE_PRESETS, rulesOf, syncAccess, type RulePreset } from "./orgs";
-import { consoleOf, everyonesPermissions, hasPermission, type Perms } from "./permissions";
+import { actOnProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
 import { planBulk } from "./orgPeople";
 
 export interface OffboardDeps { db: Db; clock: Clock; rooms: RoomHost; notFound: { error: string } }
@@ -23,13 +23,14 @@ type PlanRow = { id: string; title: string; workspace_id: string; created_by: st
 const worksInWorkspaces = (p: Perms) => ROLE_WORKSPACES[p.role] !== "none" || hasPermission(p, "plans.manageAll");
 
 /** Who can take work over: active people in the company who work in workspaces (not Guests, Helpdesk or Auditors). */
-async function recipients(db: Db, orgId: string, except: string) {
-  const ok = new Set((await everyonesPermissions(db, orgId)).filter(worksInWorkspaces).map((p) => p.userId));
+/** A department-limited holder may only name people within their department. */
+async function recipients(db: Db, orgId: string, except: string, by?: Perms) {
+  const ok = new Map((await everyonesPermissions(db, orgId)).filter(worksInWorkspaces).map((p) => [p.userId, p]));
   const rows = await db.all<{ id: string; name: string; email: string }>(
     `SELECT u.id, u.name, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.status = 'active' AND om.user_id != ? ORDER BY lower(u.name)`,
     [orgId, except],
   );
-  return rows.filter((r) => ok.has(r.id));
+  return rows.filter((r) => ok.has(r.id) && (!by || withinDepartment(by, ok.get(r.id)!.workspaces)));
 }
 
 const orgPlans = (db: Db, orgId: string) =>
@@ -96,6 +97,11 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     if (target.status === "active") {
       const check = await planBulk(db, now, x.org.id, user, x.p, "deactivate", [targetId], undefined);
       if (check.skipped.length) return c.json({ error: check.skipped[0]!.reason }, 403);
+    } else {
+      // Someone already deactivated: the same reach (never the Owner, department, nobody more powerful).
+      const held = (await everyonesPermissions(db, x.org.id, true)).find((m) => m.userId === targetId)!;
+      const cannot = actOnProblem(x.p, "people.offboard", held);
+      if (cannot) return c.json({ error: cannot }, 403);
     }
     const plans = await orgPlans(db, x.org.id);
     const owned = plans.filter((p) => p.created_by === targetId);
@@ -104,7 +110,7 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const invites = planIds.length ? Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM invites WHERE created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ? AND plan_id IN (${planIds.map(() => "?").join(",")})`, [targetId, now, ...planIds]))?.n ?? 0) : 0;
     const orgInvites = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM org_invites WHERE org_id = ? AND created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ?`, [x.org.id, targetId, now]))?.n ?? 0);
     const sessions = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?`, [targetId, now]))?.n ?? 0);
-    const people = await recipients(db, x.org.id, targetId);
+    const people = await recipients(db, x.org.id, targetId, x.p);
     const b = await c.req.json<{ dryRun?: unknown; transferTo?: unknown; planOwners?: unknown }>().catch(() => null);
     const summary = {
       person: { id: targetId, name: target.name, email: target.email, status: target.status },
@@ -179,7 +185,7 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     if (!plan) return c.json({ error: "That plan isn't in this company." }, 404);
     if (!hasPermission(x.p, "plans.manageAll", { workspaces: [plan.workspace_id] })) return c.json({ error: "Outside your department's workspaces." }, 403);
     const b = await c.req.json<{ userId?: unknown }>().catch(() => null);
-    const owner = (await recipients(db, x.org.id, "")).find((p) => p.id === b?.userId);
+    const owner = (await recipients(db, x.org.id, "", x.p)).find((p) => p.id === b?.userId);
     if (!owner) return c.json({ error: "Choose someone in the company." }, 400);
     const now = clock.now();
     await db.run(`UPDATE plans SET created_by = ? WHERE id = ?`, [owner.id, plan.id]);
