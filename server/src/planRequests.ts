@@ -24,7 +24,7 @@ export interface PlanRequestDeps<C extends Checked> {
   /** The import checks, as `user` adding `text` to the workspace. */
   check: (user: User, workspace: ImportWorkspace, text: string) => Promise<C | CheckError>;
   previewOf: (r: C) => unknown;
-  save: (user: User, r: C, title?: string) => Promise<{ id: string; state: string }>;
+  save: (user: User, r: C) => Promise<{ id: string; state: string }>;
 }
 
 interface RequestRow {
@@ -41,18 +41,21 @@ const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().rep
 export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variables: { user: User } }>, d: PlanRequestDeps<C>) {
   const { db, clock } = d;
   const notFound = { error: "This request doesn't exist or you can't see it." };
-  const mayDecide = (p: Perms | null, r: { workspace_id: string }) => hasPermission(p, "plans.approve", { workspaces: [r.workspace_id] });
-  const shape = (r: RequestRow, p: Perms | null) => ({
+  /** Approves plans for this workspace (sees its requests). */
+  const approves = (p: Perms | null, r: { workspace_id: string }) => hasPermission(p, "plans.approve", { workspaces: [r.workspace_id] });
+  /** May decide this request: an approver for its workspace, and not the person who asked (four-eyes). */
+  const mayDecide = (p: Perms | null, r: { workspace_id: string; requested_by: string }, userId: string) => approves(p, r) && r.requested_by !== userId;
+  const shape = (r: RequestRow, p: Perms | null, userId: string) => ({
     id: r.id, orgId: r.org_id, workspaceId: r.workspace_id, workspaceName: r.workspace_name, title: r.title, note: r.note,
     requester: { id: r.requested_by, name: r.requester_name }, status: r.status, decidedBy: r.decider_name, reason: r.reason, planId: r.plan_id,
-    createdAt: Number(r.created_at), decidedAt: r.decided_at === null ? null : Number(r.decided_at), mayDecide: r.status === "pending" && mayDecide(p, r),
+    createdAt: Number(r.created_at), decidedAt: r.decided_at === null ? null : Number(r.decided_at), mayDecide: r.status === "pending" && mayDecide(p, r, userId),
   });
   /** The request and the person's permissions there, when they may see it (its requester, or an approver for its workspace). */
   const visible = async (rid: string, userId: string) => {
     const r = await db.first<RequestRow>(`${ROW_SQL} WHERE r.id = ?`, [rid]);
     if (!r) return null;
     const p = await permissionsOf(db, r.org_id, userId);
-    return r.requested_by === userId || mayDecide(p, r) ? { r, p } : null;
+    return r.requested_by === userId || approves(p, r) ? { r, p } : null;
   };
   /** The workspace as the plan would be checked in it. */
   const workspaceOf = (id: string) => db.first<ImportWorkspace>(`SELECT id AS workspace_id, work_week, org_id FROM workspaces WHERE id = ?`, [id]);
@@ -69,17 +72,24 @@ export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variabl
     const b = await c.req.json<{ text?: unknown; title?: unknown; note?: unknown }>().catch(() => null);
     if (!b || typeof b.text !== "string" || !b.text.trim()) return c.json({ error: "Send the plan as text." }, 400);
     if (b.text.length > 1_000_000) return c.json({ error: "This text is too long (over 1,000,000 characters)." }, 413);
-    const pending = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM plan_requests WHERE requested_by = ? AND org_id = ? AND status = 'pending'`, [user.id, member.org_id]);
-    if (Number(pending?.n ?? 0) >= MAX_PENDING) return c.json({ error: `You have ${MAX_PENDING} requests waiting. Wait for a decision on some first.` }, 429);
+    const tooMany = { error: `You have ${MAX_PENDING} requests waiting. Wait for a decision on some first.` };
+    const pendingSql = `SELECT COUNT(*) FROM plan_requests WHERE requested_by = ? AND org_id = ? AND status = 'pending'`;
+    if (Number((await db.first<{ n: number }>(pendingSql.replace("COUNT(*)", "COUNT(*) AS n"), [user.id, member.org_id]))?.n ?? 0) >= MAX_PENDING) return c.json(tooMany, 429);
     const checked = await d.check(user, (await workspaceOf(wsId))!, b.text);
     if ("error" in checked) return c.json(checked.error, 422);
-    const title = clean(b.title, 120) || checked.plan.title;
+    // The title is always the plan's own (checked and moderated with the text), never a separate field.
+    const title = checked.plan.title;
     const note = clean(b.note, 500) || null;
     const id = crypto.randomUUID();
     const now = clock.now();
-    await db.run(`INSERT INTO plan_requests (id, org_id, workspace_id, title, text, note, requested_by, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`, [id, member.org_id, wsId, title, b.text, note, user.id, now]);
+    // The cap is checked again in the insert itself, so requests sent at once can't pass it together.
+    const added = await db.run(
+      `INSERT INTO plan_requests (id, org_id, workspace_id, title, text, note, requested_by, status, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, 'pending', ? WHERE (${pendingSql}) < ?`,
+      [id, member.org_id, wsId, title, b.text, note, user.id, now, user.id, member.org_id, MAX_PENDING],
+    );
+    if (!changed(added)) return c.json(tooMany, 429);
     for (const a of await everyonesPermissions(db, member.org_id)) {
-      if (mayDecide(a, { workspace_id: wsId })) await notify(db, now, { userId: a.userId, kind: "plan-request", text: `${user.name} asked for a plan: ${title}`, link: `/plan-requests/${id}` }, user.id);
+      if (approves(a, { workspace_id: wsId })) await notify(db, now, { userId: a.userId, kind: "plan-request", text: `${user.name} asked for a plan: ${title}`, link: `/plan-requests/${id}` }, user.id);
     }
     return c.json({ id, status: "pending" }, 201);
   });
@@ -90,14 +100,20 @@ export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variabl
     const orgId = c.req.param("id");
     const p = (await orgOf(db, orgId)) ? await permissionsOf(db, orgId, user.id) : null;
     if (!p) return c.json({ error: "This company doesn't exist or you aren't in it." }, 404);
-    const rows = await db.all<RequestRow>(`${ROW_SQL} WHERE r.org_id = ? AND (r.requested_by = ? OR r.status = 'pending') ORDER BY r.created_at DESC, r.rowid DESC LIMIT 500`, [orgId, user.id]);
-    const requests = rows.filter((r) => r.requested_by === user.id || mayDecide(p, r)).slice(0, 100).map((r) => shape(r, p));
+    // Pending ones in the approver's scope (every workspace, or their department's), plus their own.
+    const scope = !p.set.has("plans.approve") ? null : p.limitedToDepartment ? p.workspaces : "all";
+    const inScope = scope === null ? "0" : scope === "all" ? "1" : scope.length ? `r.workspace_id IN (${scope.map(() => "?").join(", ")})` : "0";
+    const rows = await db.all<RequestRow>(
+      `${ROW_SQL} WHERE r.org_id = ? AND (r.requested_by = ? OR (r.status = 'pending' AND ${inScope})) ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
+      [orgId, user.id, ...(Array.isArray(scope) ? scope : [])],
+    );
+    const requests = rows.filter((r) => r.requested_by === user.id || approves(p, r)).map((r) => shape(r, p, user.id));
     return c.json({ canApprove: p.set.has("plans.approve"), requests });
   });
 
   app.get("/api/plan-requests/:rid", async (c) => {
     const v = await visible(c.req.param("rid"), c.get("user").id);
-    return v ? c.json({ ...shape(v.r, v.p), orgName: (await orgOf(db, v.r.org_id))?.name ?? "" }) : c.json(notFound, 404);
+    return v ? c.json({ ...shape(v.r, v.p, c.get("user").id), orgName: (await orgOf(db, v.r.org_id))?.name ?? "" }) : c.json(notFound, 404);
   });
 
   // The plan as it would be made (the same preview the New plan screen shows), checked as its requester.
@@ -115,7 +131,8 @@ export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variabl
     const v = await visible(c.req.param("rid"), user.id);
     if (!v) return c.json(notFound, 404);
     const { r } = v;
-    if (!mayDecide(v.p, r)) return c.json({ error: "Your role can't approve or deny plan requests here." }, 403);
+    if (r.requested_by === user.id) return c.json({ error: "Someone else needs to approve your request." }, 403);
+    if (!mayDecide(v.p, r, user.id)) return c.json({ error: "Your role can't approve or deny plan requests here." }, 403);
     if (r.status !== "pending") return c.json({ error: `This request was already ${r.status === "approved" ? "approved" : "turned down"}${r.decider_name ? ` by ${r.decider_name}` : ""}.` }, 409);
     const b = await c.req.json<{ decision?: unknown; reason?: unknown }>().catch(() => null);
     const reason = clean(b?.reason, 500);
@@ -134,11 +151,12 @@ export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variabl
     const role = await db.first<{ role: string }>(`SELECT role FROM members WHERE workspace_id = ? AND user_id = ?`, [r.workspace_id, r.requested_by]);
     const ws = await workspaceOf(r.workspace_id);
     if (!requester || !role || !ws || !(await permissionsOf(db, r.org_id, r.requested_by))) return c.json({ error: `${r.requester_name} is no longer in this workspace. Deny the request instead.` }, 409);
+    // The requester's own permission to ask isn't checked again: the approver's decision is enough.
     const checked = await d.check(requester, ws, r.text);
     if ("error" in checked) return c.json(checked.error, 422);
     // Claim the request first, so two approvers can't both make the plan.
     if (!changed(await db.run(`UPDATE plan_requests SET status = 'approved', decided_by = ?, reason = ?, decided_at = ? WHERE id = ? AND status = 'pending'`, [user.id, reason || null, now, r.id]))) return c.json({ error: "Someone decided this request just now." }, 409);
-    const { id: planId } = await d.save(requester, checked, r.title);
+    const { id: planId } = await d.save(requester, checked);
     // The requester manages their plan, even when the workspace only lets them view (they are its maker).
     if (role.role === "viewer") await db.run(`INSERT INTO plan_members (plan_id, user_id, role, added_by, added_at) VALUES (?, ?, 'editor', ?, ?) ON CONFLICT (plan_id, user_id) DO NOTHING`, [planId, requester.id, user.id, now]);
     await db.run(`UPDATE plan_requests SET plan_id = ? WHERE id = ?`, [planId, r.id]);

@@ -56,7 +56,7 @@ export function PlanRequestPage({ id }: { id: string }) {
         {r.status === "denied" && <p className="m-0 text-[15px]">Turned down by {r.decidedBy}{r.decidedAt ? ` on ${when(r.decidedAt)}` : ""}. Reason: {r.reason}</p>}
         {r.mayDecide && !denying && (
           <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void decide("approve")} disabled={busy}><Check aria-hidden size={18} /> Approve</Button>
+            <Button onClick={() => void decide("approve")} disabled={busy || !preview} title={preview ? undefined : "Approve once the plan's preview has loaded"}><Check aria-hidden size={18} /> Approve</Button>
             <Button variant="secondary" onClick={() => setDenying(true)} disabled={busy}><X aria-hidden size={18} /> Turn down</Button>
           </div>
         )}

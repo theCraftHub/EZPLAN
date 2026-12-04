@@ -222,7 +222,7 @@ export const api = {
   providers: () => call<{ providers: { id: string; label: string }[] }>("/auth/providers"),
   plans: () => call<{ plans: PlanSummary[] }>("/api/plans"),
   plan: (id: string) => call<PlanDetail>(`/api/plans/${encodeURIComponent(id)}`),
-  preview: (text: string, people: People = {}, fileName?: string) => call<ImportPreview>("/api/plans/preview", { method: "POST", body: JSON.stringify({ text, people, ...(fileName ? { fileName } : {}) }) }),
+  preview: (text: string, people: People = {}, fileName?: string, workspaceId?: string) => call<ImportPreview>("/api/plans/preview", { method: "POST", body: JSON.stringify({ text, people, ...(fileName ? { fileName } : {}), ...(workspaceId ? { workspaceId } : {}) }) }),
   ops: () => call<{
     at: number;
     people: { total: number; active7: number; active30: number; suspended: number };

@@ -14,6 +14,9 @@ const PMO = "u-rp|Pia Pmo|pia@req.test";
 const MEM = "u-rm|Mia Member|mia@req.test"; // first workspace
 const YARD = "u-ry|Yul Yard|yul@req.test"; // Member in the Yard workspace
 const OUT = "u-rx|Oz Outsider|oz@else.test";
+const BOTH = "u-rb|Bo Both|bo@req.test"; // custom role: may ask for and approve plans, not make them
+const LEFT = "u-rl|Lee Left|lee@req.test"; // asks, then is deactivated
+const AUD = "u-ra|Ari Audit|ari@req.test"; // Auditor: views every workspace, may ask for plans
 const PLAN = (title: string) => `---\nrakuplan: 1\ntitle: ${title}\n---\n## P1: Work\n- [ ] T1: Do (1d)`;
 
 export function planRequestsContract(hostName: string, factory: HostFactory) {
@@ -36,13 +39,17 @@ export function planRequestsContract(hostName: string, factory: HostFactory) {
       const people = [
         { email: "dan@req.test", role: "dept_admin", workspaceId: ws }, { email: "pia@req.test", role: "pmo", workspaceId: ws },
         { email: "mia@req.test", role: "member", workspaceId: ws }, { email: "yul@req.test", role: "member", workspaceId: yard },
+        { email: "bo@req.test", role: "member", workspaceId: ws }, { email: "lee@req.test", role: "member", workspaceId: ws }, { email: "ari@req.test", role: "auditor" },
       ];
       const sent = await req("POST", `/api/orgs/${org}/invites`, { people }, OWNER);
       expect(sent.status).toBe(201);
-      for (const [i, u] of [DEPT, PMO, MEM, YARD].entries()) {
+      for (const [i, u] of [DEPT, PMO, MEM, YARD, BOTH, LEFT, AUD].entries()) {
         expect((await req("POST", `/api/join/${(sent.body.invited[i].link as string).split("/join/")[1]}/accept`, {}, u)).status).toBe(200);
       }
       await get("/api/me", OUT);
+      const role = await req("POST", `/api/orgs/${org}/roles`, { name: "Coordinator", permissions: ["plans.request", "plans.approve", "ai.use"] }, OWNER);
+      expect(role.status).toBe(201);
+      expect((await req("PUT", `/api/orgs/${org}/people/u-rb/permissions`, { customRole: role.body.id }, OWNER)).status).toBe(200);
     }, 90_000);
     afterAll(async () => { await host?.stop(); });
 
@@ -50,6 +57,8 @@ export function planRequestsContract(hostName: string, factory: HostFactory) {
       const refused = await req("POST", "/api/plans", { workspaceId: ws, text: PLAN("Direct") }, MEM);
       expect(refused.status).toBe(403);
       expect(refused.body.error).toContain("Ask for this plan instead");
+      // Refused before the text is read: no parsing or moderation is spent on it.
+      expect((await req("POST", "/api/plans", { workspaceId: ws, text: "not a plan at all" }, MEM)).status).toBe(403);
       expect((await req("POST", "/api/masters/import", { workspaceId: ws, text: "# Plan: A\n## P1: W\n- [ ] T1: Do (1d)" }, MEM)).status).toBe(403);
       expect((await req("POST", "/api/plans", { workspaceId: ws, text: PLAN("By PMO") }, PMO)).status).toBe(201);
       expect((await req("POST", "/api/plans", { workspaceId: ws, text: PLAN("By Dept") }, DEPT)).status).toBe(201);
@@ -88,6 +97,8 @@ export function planRequestsContract(hostName: string, factory: HostFactory) {
       expect(dept.requests.map((x) => x.title).sort()).toEqual(["Bad", "Shop refit"]);
       expect(dept.requests.find((x) => x.id === mineId)).toMatchObject({ title: "Shop refit", note: "Needed before spring", workspaceName: "Req Co", requester: { id: "u-rm", name: "Mia Member" }, status: "pending", mayDecide: true });
       expect(dept.requests[0]!.text).toBeUndefined();
+      expect((await get(`/api/plan-requests/${mineId}`, OUT)).status).toBe(404);
+      expect((await get(`/api/plan-requests/${mineId}`, YARD)).status).toBe(404);
       const mine = await list(MEM);
       expect(mine.canApprove).toBe(false);
       expect(mine.requests.map((x) => x.title).sort()).toEqual(["Bad", "Shop refit"]);
@@ -131,5 +142,45 @@ export function planRequestsContract(hostName: string, factory: HostFactory) {
       expect((await host.sql!(`SELECT COUNT(*) AS n FROM plans WHERE title = 'Yard fence'`))[0]).toMatchObject({ n: 0 });
       expect((await get(`/api/orgs/${org}/audit?action=plan.request.denied`, OWNER)).body.items[0]).toMatchObject({ actor: "Rae Owner", target: "Yard fence" });
     });
+
+    it("the title is always the plan's own, never a separate field", async () => {
+      const r = await req("POST", `/api/workspaces/${ws}/plan-requests`, { text: PLAN("Real title"), title: "Something unchecked" }, MEM);
+      expect(r.status).toBe(201);
+      expect((await get(`/api/plan-requests/${r.body.id}`, MEM)).body.title).toBe("Real title");
+      expect((await notices(OWNER)).some((n) => n.text.includes("Something unchecked"))).toBe(false);
+      const ok = await req("POST", `/api/plan-requests/${r.body.id}`, { decision: "approve" }, OWNER);
+      expect((await host.sql!(`SELECT title FROM plans WHERE id = ?`, [ok.body.planId]))[0]).toEqual({ title: "Real title" });
+    });
+
+    it("nobody approves their own request", async () => {
+      expect((await get("/api/me", BOTH)).body.workspaces.find((w: { id: string }) => w.id === ws)?.can).toEqual({ create: false, request: true, approve: true });
+      const own = (await ask(ws, "Bo's shelf", BOTH)).body.id as string;
+      const refused = await req("POST", `/api/plan-requests/${own}`, { decision: "approve" }, BOTH);
+      expect([refused.status, refused.body.error]).toEqual([403, "Someone else needs to approve your request."]);
+      expect((await req("POST", `/api/plan-requests/${own}`, { decision: "deny", reason: "No" }, BOTH)).status).toBe(403);
+      const list_ = await list(BOTH);
+      expect(list_.requests.find((x) => x.id === own)).toMatchObject({ status: "pending", mayDecide: false });
+      expect(list_.requests.find((x) => x.title === "Bad")).toMatchObject({ mayDecide: true }); // others' requests, yes
+      expect((await req("POST", `/api/plan-requests/${own}`, { decision: "approve" }, OWNER)).status).toBe(200);
+    });
+
+    it("someone who left can't be given the plan; a viewer who asked gets to edit it", async () => {
+      const gone = (await ask(ws, "Lee's leftover", LEFT)).body.id as string;
+      expect((await req("POST", `/api/orgs/${org}/people/bulk`, { action: "deactivate", ids: ["u-rl"] }, OWNER)).status).toBe(200);
+      expect((await req("POST", `/api/plan-requests/${gone}`, { decision: "approve" }, OWNER)).status).toBe(409);
+      expect((await req("POST", `/api/plan-requests/${gone}`, { decision: "deny", reason: "They left" }, OWNER)).status).toBe(200);
+
+      expect((await get("/api/me", AUD)).body.workspaces.find((w: { id: string }) => w.id === ws)).toMatchObject({ role: "viewer", can: { create: false, request: true, approve: false } });
+      const asked = (await ask(ws, "Audit plan", AUD)).body.id as string;
+      const ok = await req("POST", `/api/plan-requests/${asked}`, { decision: "approve" }, OWNER);
+      expect(ok.status).toBe(200);
+      expect((await get(`/api/plans/${ok.body.planId}`, AUD)).body.role).toBe("editor");
+    });
+
+    it("caps waiting requests at 20 a person", async () => {
+      for (let i = 1; i <= 20; i++) expect((await ask(yard, `Yard job ${i}`, YARD)).status).toBe(201);
+      const over = await ask(yard, "Yard job 21", YARD);
+      expect([over.status, over.body.error]).toEqual([429, "You have 20 requests waiting. Wait for a decision on some first."]);
+    }, 60_000);
   });
 }

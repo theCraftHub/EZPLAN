@@ -373,8 +373,12 @@ export function createApp(ports: Ports) {
     return people;
   }
 
-  /** Reads and checks a pasted or uploaded plan (shared by preview and save). Nothing is stored. */
-  async function readImport(c: Context, user: User) {
+  /**
+   * Reads and checks a pasted or uploaded plan (shared by preview and save). Nothing is stored.
+   * `o.forSave`: the workspace must take new plans from this person (checked before any parsing or
+   * moderation is spent). The preview only checks; viewers who may ask for plans preview too.
+   */
+  async function readImport(c: Context, user: User, o: { forSave?: boolean } = {}) {
     const body = await c.req.json<{ text?: unknown; fileName?: unknown; workspaceId?: unknown; people?: unknown }>().catch(() => null);
     if (!body || typeof body.text !== "string") return { error: c.json({ error: "Send the plan as text." }, 400) };
     if (body.text.length > MAX_BODY_CHARS) return { error: c.json({ error: "This text is too long (over 1,000,000 characters)." }, 413) };
@@ -385,7 +389,13 @@ export function createApp(ports: Ports) {
       typeof body.workspaceId === "string" ? [user.id, body.workspaceId] : [user.id],
     );
     if (!workspace) return { error: c.json({ error: "That workspace doesn't exist or you aren't in it." }, 404) };
-    if (workspace.role === "viewer") return { error: c.json({ error: "Viewers can't add plans to this workspace." }, 403) };
+    if (o.forSave || !workspace.org_id) {
+      if (workspace.role === "viewer") return { error: c.json({ error: "Viewers can't add plans to this workspace." }, 403) };
+      const problem = o.forSave ? await companyPlanProblem(user.id, workspace.org_id, workspace.workspace_id, "plans.create") : null;
+      if (problem) return { error: c.json({ error: problem }, 403) };
+    } else if (workspace.role === "viewer" && !hasPermission(await permissionsOf(db, workspace.org_id, user.id), "plans.request", { workspaces: [workspace.workspace_id] })) {
+      return { error: c.json({ error: "Viewers can't add plans to this workspace." }, 403) };
+    }
     // Availability typed on the preview screen: names to { hours a week, working days, days off }.
     let people: Record<string, PersonAvailability> = {};
     if (body.people !== undefined) {
@@ -433,10 +443,10 @@ export function createApp(ports: Ports) {
   }
 
   /** Saves a checked plan with `user` as its maker (held for review when moderation says so). */
-  async function savePlan(user: User, r: CheckedImport, title?: string) {
+  async function savePlan(user: User, r: CheckedImport) {
     const id = crypto.randomUUID();
     const now = clock.now();
-    const plan = { ...r.plan, id, ...(title ? { title } : {}) };
+    const plan = { ...r.plan, id };
     const state = r.preview.moderation.verdict === "review" ? "review" : "active";
     await db.batch([
       { sql: `INSERT INTO plans (id, workspace_id, title, state, room, version, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`, params: [id, r.workspace.workspace_id, plan.title, state, newRoomJson(plan), user.id, now, now] },
@@ -522,10 +532,8 @@ export function createApp(ports: Ports) {
 
   app.post("/api/plans", async (c) => {
     const user = c.get("user");
-    const r = await readImport(c, user);
+    const r = await readImport(c, user, { forSave: true });
     if ("error" in r) return r.error;
-    const problem = await companyPlanProblem(user.id, r.workspace.org_id, r.workspace.workspace_id, "plans.create");
-    if (problem) return c.json({ error: problem }, 403);
     const { id, state } = await savePlan(user, r);
     return c.json({ id, state, notices: r.preview.notices, parseIssues: r.preview.parseIssues, check: r.preview.check }, 201);
   });

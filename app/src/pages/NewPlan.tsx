@@ -54,7 +54,7 @@ export function NewPlan({ me }: { me: Me }) {
         setStep("master");
         return;
       }
-      setPreview(await api.preview(body, {}, fileName));
+      setPreview(await api.preview(body, {}, fileName, target));
       setPeople({});
       setStep("preview");
     } catch (e) {
@@ -133,7 +133,7 @@ export function NewPlan({ me }: { me: Me }) {
       )}
       {step === "preview" && preview && !sent && (
         <Preview
-          preview={preview} text={text} fileName={fileName} people={people} setPeople={setPeople} fullTime={fullTime} busy={busy} onBack={back("paste")} onSave={(p) => void save(p)}
+          preview={preview} workspaceId={target} text={text} fileName={fileName} people={people} setPeople={setPeople} fullTime={fullTime} busy={busy} onBack={back("paste")} onSave={(p) => void save(p)}
           asking={asking} onAsk={(n) => void ask(n)}
           where={!setup && places.length > 1 ? (
             <label className="flex flex-col gap-1.5 text-sm font-semibold">Add it to
@@ -295,26 +295,29 @@ function Paste(props: { text: string; setText: (t: string) => void; fileName: st
   );
 }
 
-function Preview(props: { preview: ImportPreview; text: string; fileName: string | undefined; people: People; setPeople: (p: People) => void; fullTime: number; busy: boolean; onBack: () => void; onSave: (p: People) => void; asking: boolean; onAsk: (note: string) => void; where: ReactNode }) {
+function Preview(props: { preview: ImportPreview; workspaceId: string | undefined; text: string; fileName: string | undefined; people: People; setPeople: (p: People) => void; fullTime: number; busy: boolean; onBack: () => void; onSave: (p: People) => void; asking: boolean; onAsk: (note: string) => void; where: ReactNode }) {
   const { preview, people, setPeople } = props;
   const [live, setLive] = useState<ImportPreview>(preview);
   const [updating, setUpdating] = useState(false);
-  // The finish date updates as availability is typed (the server runs the same scheduler).
+  // The finish date updates as availability is typed (the server runs the same scheduler), and the
+  // checks follow the workspace picked (its members' names, its work week).
+  const shownFor = useRef(props.workspaceId);
   useEffect(() => {
-    if (!Object.keys(people).length) return setLive(preview);
+    if (!Object.keys(people).length && shownFor.current === props.workspaceId) return setLive(preview);
     setUpdating(true);
     const t = setTimeout(() => {
-      api.preview(props.text, people, props.fileName).then(setLive).catch(() => {}).finally(() => setUpdating(false));
+      const ws = props.workspaceId;
+      api.preview(props.text, people, props.fileName, ws).then((p) => { shownFor.current = ws; setLive(p); }).catch(() => {}).finally(() => setUpdating(false));
     }, 300);
     return () => clearTimeout(t);
-  }, [people]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [people, props.workspaceId]); // eslint-disable-line react-hooks/exhaustive-deps
   const setHours = (name: string, h: number) => setPeople({ ...people, [name]: { ...people[name], hoursPerWeek: h } });
   const addOff = (name: string, start: string, end: string) => setPeople({ ...people, [name]: { ...people[name], timeOff: [...(people[name]?.timeOff ?? []), { start, end }] } });
   const removeOff = (name: string, i: number) => setPeople({ ...people, [name]: { ...people[name], timeOff: (people[name]?.timeOff ?? []).filter((_, j) => j !== i) } });
   const solo = preview.people.length <= 1;
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_1.1fr]">
-      <PlanPreviewCard preview={preview} live={live} updating={updating} />
+      <PlanPreviewCard preview={live} live={live} updating={updating} />
       {props.asking ? <AskCard where={props.where} busy={props.busy} onBack={props.onBack} onAsk={props.onAsk} /> : (
       <Card aria-label="Availability" className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
