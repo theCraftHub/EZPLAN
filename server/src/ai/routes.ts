@@ -24,6 +24,7 @@ import {
   type Suppression,
   type WorkWeek,
   type MoneyLevel,
+  type StatusFacts,
   planFor,
   ratesOf,
   withoutMoney,
@@ -264,19 +265,23 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     const limit = await svc.blockedBy(a.workspace_id, user.id, "report");
     if (limit) return c.json({ error: limit }, 429);
     const ai = d.ai;
-    const { result, held, attempts } = await withRefusalRule(() => ai.report(facts));
+    // The AI never sees money: it words the facts without the budget, and the Budget section comes
+    // from the plain version afterwards (for people who see the budget; facts have none otherwise).
+    const { budget: _money, ...unpriced } = facts;
+    const aiFacts: StatusFacts = unpriced;
+    const { result, held, attempts } = await withRefusalRule(() => ai.report(aiFacts));
     if (held) {
       for (const r of attempts) await svc.log(user, a.workspace_id, id, "report", r);
-      await svc.hold(id, user, "report", !result.ok ? result.category : null, JSON.stringify(facts));
+      await svc.hold(id, user, "report", !result.ok ? result.category : null, JSON.stringify(aiFacts));
       return c.json({ error: heldMessage, held: true }, 423);
     }
     if (!result.ok) {
       for (const r of attempts) await svc.log(user, a.workspace_id, id, "report", r);
       return c.json({ facts, text: template, source: "template", note: `${result.message} Here's the plain version.` });
     }
-    // The AI may only reword: any number not in the facts means the plain version is used.
-    // ...and money stays in the Budget section (the only part hidden from people without budget access).
-    // Every money figure the plan has, besides the totals in the facts: phase totals, the wage-based part, task costs.
+    // The AI may only reword: any number not in its facts means the plain version is used. A Budget
+    // section it wrote anyway is dropped. Backstop: any money figure of the plan in its wording (it
+    // never saw one) also means the plain version: the totals, phase totals, task costs, wage totals.
     const priced = budgetOf(planFor(room.plan, money), { rates, time, workWeek });
     const wages = wageTotalsOf(room.plan, { rates, time, workWeek });
     const figures = money === "none" ? [] : [
@@ -284,10 +289,13 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
       ...[...priced.tasks.values()].flatMap((t) => [t.planned ?? 0, t.actual ?? 0]),
       ...(wages ? [wages.planned, wages.actual, wages.forecast, ...Object.values(wages.byPhase).flatMap((p) => [p.planned, p.actual])] : []),
     ];
-    const faithful = onlyKnownNumbers(result.value, facts) && !moneyOutsideBudget(result.value, facts, figures);
+    const worded = { headline: result.value.headline, sections: result.value.sections.filter((s) => s.title.trim().toLowerCase() !== "budget") };
+    const known = onlyKnownNumbers(worded, aiFacts);
+    const faithful = known && !moneyOutsideBudget(worded, facts, figures);
     for (const r of attempts) await svc.log(user, a.workspace_id, id, "report", r, r.ok && !faithful ? "rejected" : undefined);
-    if (!faithful) return c.json({ facts, text: template, source: "template", note: onlyKnownNumbers(result.value, facts) ? "The AI wording put money outside the Budget section, so the plain version is shown." : "The AI wording added numbers that aren't in the plan, so the plain version is shown." });
-    return c.json({ facts, text: result.value, source: "ai", usage: await svc.usage(a.workspace_id, user.id) });
+    if (!faithful) return c.json({ facts, text: template, source: "template", note: known ? "The AI wording mentioned money, so the plain version is shown." : "The AI wording added numbers that aren't in the plan, so the plain version is shown." });
+    const text = { ...worded, sections: [...worded.sections, ...template.sections.filter((s) => s.title === "Budget")] };
+    return c.json({ facts, text, source: "ai", usage: await svc.usage(a.workspace_id, user.id) });
   });
 
   app.get("/api/me/ai", async (c) => {

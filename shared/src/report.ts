@@ -100,8 +100,8 @@ export function onlyKnownNumbers(text: ReportText, facts: StatusFacts): boolean 
 }
 
 const CURRENCY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?[$€£¥₹]|\d\s?(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\b|\b(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\s?\d/i;
-/** A written number, with any grouping or decimal marks inside it: "1,200.50", "1.200,50", "1 200", "1'200". */
-const WRITTEN_NUMBER = /\d(?:[\d.,'’    ]*\d)?/g;
+/** Marks that can sit inside one written number: grouping or decimal marks, one at a time. */
+const INSIDE_NUMBER = /^[.,'’    ]$/;
 
 /**
  * The values a written number can mean, whichever convention it uses: grouping marks dropped
@@ -116,22 +116,39 @@ export function numberReadings(written: string): number[] {
 }
 
 /**
- * True when wording puts money outside the Budget section (headline or another section): an amount
- * marked with a currency, or a number that reads as one of the budget figures under any grouping or
- * decimal convention ("1.200", "1 200", "1'200", "1,200.00"). `figures`: more money the plan has
- * (phase totals, wage totals) besides the facts' own. Status updates are read by everyone on the plan
- * and only the Budget section is hidden from people without budget access, so such wording is
- * replaced by the plain version.
+ * Every way the digits in a text could be read as one number: each run of digits alone, and each
+ * stretch of up to five neighbouring runs joined by a single grouping or decimal mark ("1.200",
+ * "1 200", "1'200", "1.200,00"), under both conventions. Neighbouring numbers ("T3 1200",
+ * "1200, 98765") are therefore also read one by one, never only merged.
+ */
+export function numberCandidates(text: string): number[] {
+  const runs = [...text.matchAll(/\d+/g)].map((m) => ({ at: m.index!, digits: m[0] }));
+  const out = new Set<number>();
+  for (let i = 0; i < runs.length; i++) {
+    let written = runs[i]!.digits;
+    for (const c of numberReadings(written)) out.add(c);
+    for (let j = i + 1; j < runs.length && j < i + 5; j++) {
+      const gap = text.slice(runs[j - 1]!.at + runs[j - 1]!.digits.length, runs[j]!.at);
+      if (!INSIDE_NUMBER.test(gap)) break;
+      written += gap + runs[j]!.digits;
+      for (const c of numberReadings(written)) out.add(c);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * A backstop on AI wording (which is made from facts without any money): true when it shows money
+ * outside the Budget section: an amount marked with a currency, or any reading of its numbers (see
+ * numberCandidates) equal to one of the budget figures. `figures`: more money the plan has (phase,
+ * task and wage totals) besides the facts' own.
  */
 export function moneyOutsideBudget(text: ReportText, facts: StatusFacts, figures: number[] = []): boolean {
   const outside = [text.headline, ...text.sections.filter((s) => s.title.trim().toLowerCase() !== "budget").flatMap((s) => [s.title, s.text])].join("\n");
   if (CURRENCY_AMOUNT.test(outside)) return true;
   const b = facts.budget;
-  if (!b && !figures.length) return false;
   if (b?.currency && /^[A-Za-z]{3}$/.test(b.currency) && new RegExp(`\\b${b.currency}\\b`, "i").test(outside) && /\d/.test(outside)) return true;
   const money = new Set([...(b ? [b.planned, b.actual, b.forecast, b.overBy] : []), ...figures].filter((n) => n > 0).map((n) => Math.round(n * 100)));
-  for (const written of outside.match(WRITTEN_NUMBER) ?? []) {
-    if (numberReadings(written.trim()).some((c) => money.has(c))) return true;
-  }
-  return false;
+  if (!money.size) return false;
+  return numberCandidates(outside).some((c) => money.has(c));
 }

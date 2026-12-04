@@ -381,12 +381,27 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       expect((await get(`/api/plans/${ok.body.planId}`, OWNER)).text).toMatch(COST);
     });
 
+    it("the AI never receives money for a report, even from a wages holder", async () => {
+      // A refused report is held for review with the exact facts the AI was given.
+      const id = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Payload [refuse]") }, OWNER)).body.id as string;
+      await host.sql!(`INSERT INTO plan_people (plan_id, name_key, name, availability, updated_at) VALUES (?, 'rita', 'Rita', ?, 0)`, [id, JSON.stringify({ hoursPerWeek: 40, rate: 123457 })]);
+      expect((await req("POST", `/api/plans/${id}/time`, { taskId: "T2", date: "2027-01-04", hours: 2, person: "Rita" }, OWNER)).status).toBe(201);
+      expect((await req("POST", `/api/plans/${id}/report`, {}, OWNER)).body.facts.budget).toBeTruthy(); // the facts have money...
+      expect((await req("POST", `/api/plans/${id}/report`, { ai: true }, OWNER)).status).toBe(423);
+      const rows = await host.sql!(`SELECT excerpt FROM safety_holds WHERE plan_id = ? AND feature = 'report'`, [id]);
+      expect(rows).toHaveLength(1);
+      const sent = rows[0]!.excerpt as string;
+      expect(sent.length).toBeLessThan(600); // the whole payload, not cut short
+      expect(JSON.parse(sent).planTitle).toBe("Payload [refuse]");
+      expectNone([{ path: "ai facts", text: sent }]); // ...the AI's don't
+      expect(sent).not.toMatch(/budget/i);
+    });
+
     it("AI report wording with money outside the Budget section falls back to the plain version", async () => {
       const id = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend [spend]").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
       const r = await req("POST", `/api/plans/${id}/report`, { ai: true }, OWNER);
       expect(r.status).toBe(200);
       expect(r.body.source).toBe("template");
-      expect(r.body.note).toMatch(/Budget section/);
       // Budget figures written in any convention outside Budget fall back too; other numbers don't.
       await host.sql!(`INSERT INTO ai_allowances (workspace_id, user_id, monthly_checks, monthly_reports, set_by, set_at) VALUES (?, 'u-ro', 50, 50, 'u-ro', 0)`, [ws]);
       const euro = (say: string) => PLAN.replace("Sentinel fit-out", `Euro [say:${say}]`).replace("currency: USD", "currency: EUR").replace("cost: 987654", "cost: 98765/1200");
@@ -399,6 +414,10 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       const ok = await req("POST", `/api/plans/${fine}/report`, { ai: true }, OWNER);
       expect(ok.body.source).toBe("ai");
       expect(JSON.stringify(ok.body.text)).toContain("3 tasks left");
+      // The AI words everything but the budget; the Budget section is the plain one, added for those who see it.
+      const sections = ok.body.text.sections as { title: string; text: string }[];
+      expect(sections.at(-1)!.title).toBe("Budget");
+      expect(sections.filter((x) => x.title === "Budget")).toHaveLength(1);
       // Without the marker the AI wording is used.
       const plain = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend calmly").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
       expect((await req("POST", `/api/plans/${plain}/report`, { ai: true }, OWNER)).body.source).toBe("ai");

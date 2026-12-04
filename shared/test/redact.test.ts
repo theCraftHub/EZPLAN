@@ -80,5 +80,9 @@ describe("money redaction", () => {
     }
     expect(moneyOutsideBudget(r("Fine.", ["Progress", "3 tasks left, 40% done."]), eur)).toBe(false);
     expect(moneyOutsideBudget(r("Fine.", ["Progress", "Phase one at 4.500."]), eur, [4500])).toBe(true);
+    // Neighbouring numbers are read one by one too (never only merged).
+    for (const say of ["T3 1200 spent.", "Spent 1200, 98765 planned.", "Done: T3, 1200 spent so far.", "Week 2 1.200 spent.", "Spent 1200,98765."]) {
+      expect([say, moneyOutsideBudget(r("Fine.", ["Progress", say]), eur)]).toEqual([say, true]);
+    }
   });
 });

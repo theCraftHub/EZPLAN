@@ -64,8 +64,7 @@ export class LiveRoom {
   /** A message for everyone in the room (e.g. availability changed). */
   notify(message: ServerMessage): Promise<void> {
     return this.serial(async () => {
-      await this.fresh();
-      this.broadcast(message);
+      this.broadcast(message, await this.fresh());
     });
   }
 
@@ -88,39 +87,57 @@ export class LiveRoom {
     }
   }
 
-  /**
-   * Ends connections whose money level changed (see the note at the top). Returns the levels it worked
-   * out again, by person.
-   */
-  private async fresh(): Promise<Map<string, MoneyLevel>> {
-    const levels = new Map<string, MoneyLevel>();
-    const peers = this.peers();
-    if (!peers.length) return levels;
-    const now = await this.core.moneyEpoch();
-    for (const p of peers) {
-      if (p.epoch === now) continue;
-      const id = p.actor.userId;
-      if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
-      if (levels.get(id) !== (p.money ?? "none")) this.end(p);
-      else {
-        p.epoch = now;
-        p.setEpoch?.(now);
-      }
+  /** Checks one connection against `epoch`: ends it when its level changed, else records the epoch. */
+  private async check(p: Peer, epoch: string, levels: Map<string, MoneyLevel>): Promise<MoneyLevel> {
+    const id = p.actor.userId;
+    if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
+    const level = levels.get(id)!;
+    if (level !== (p.money ?? "none")) this.end(p);
+    else {
+      p.epoch = epoch;
+      p.setEpoch?.(epoch);
     }
-    return levels;
+    return level;
+  }
+
+  /**
+   * Ends connections whose money level changed (see the note at the top). Returns the epoch it checked
+   * against and the levels it worked out again, by person. Connections that attach while this runs
+   * aren't in it: broadcast() treats any connection not at this epoch as having no money access.
+   */
+  private async fresh(): Promise<{ epoch: string; levels: Map<string, MoneyLevel> }> {
+    const levels = new Map<string, MoneyLevel>();
+    // Nobody here: nothing to check (a connection attaching later isn't at this made-up epoch).
+    if (!this.peers().length) return { epoch: "\u0000nobody", levels };
+    const epoch = await this.core.moneyEpoch();
+    for (const p of this.peers()) if (p.epoch !== epoch) await this.check(p, epoch, levels);
+    return { epoch, levels };
   }
 
   /** This connection's level now (the host may hand us a copy of the connection, so ask by person). */
   private async levelOf(peer: Peer): Promise<MoneyLevel> {
-    return (await this.fresh()).get(peer.actor.userId) ?? peer.money ?? "none";
+    const { epoch, levels } = await this.fresh();
+    if (levels.has(peer.actor.userId)) return levels.get(peer.actor.userId)!;
+    if (peer.epoch === epoch) return peer.money ?? "none";
+    return this.check(peer, epoch, levels); // attached while fresh() ran
   }
 
-  private broadcast(message: ServerMessage, except?: Peer) {
+  /**
+   * Sends a message to every connection at its level. `at`: the epoch the levels were checked against;
+   * a connection not at it (attached since, or checked under an older epoch) gets the money-free
+   * variant now and is checked again right after. `null`: the message carries no money (presence).
+   */
+  private broadcast(message: ServerMessage, at: { epoch: string } | null, except?: Peer) {
     // One text per money level, made once.
     const texts = new Map<MoneyLevel, string>();
+    let recheck = false;
     for (const p of this.peers()) {
       if (p === except) continue;
-      const level = p.money ?? "none";
+      let level = p.money ?? "none";
+      if (at && p.epoch !== at.epoch) {
+        level = "none";
+        recheck = true;
+      }
       let text = texts.get(level);
       if (text === undefined) texts.set(level, (text = JSON.stringify(messageFor(message, level))));
       try {
@@ -129,6 +146,7 @@ export class LiveRoom {
         // A connection that just closed; the host removes it.
       }
     }
+    if (recheck) void this.serial(() => this.fresh()).catch(() => undefined);
   }
 
   presence(): void {
@@ -138,17 +156,14 @@ export class LiveRoom {
       if (known) known.connections++;
       else people.set(p.actor.userId, { userId: p.actor.userId, name: p.actor.name, connections: 1 });
     }
-    this.broadcast({ t: "presence", people: [...people.values()] });
+    this.broadcast({ t: "presence", people: [...people.values()] }, null);
   }
 
   /** An edit from the HTTP API: applied in the same queue and broadcast to every connection. */
   applyFromApi(envelope: OpEnvelope, actor: Actor): Promise<ApplyResult> {
     return this.serial(async () => {
       const result = await this.core.apply(envelope, actor);
-      if (result.status === "applied") {
-        await this.fresh();
-        this.broadcast({ t: "applied", applied: result.applied, version: result.version });
-      }
+      if (result.status === "applied") this.broadcast({ t: "applied", applied: result.applied, version: result.version }, await this.fresh());
       return result;
     });
   }
@@ -189,8 +204,7 @@ export class LiveRoom {
         if (result.status === "missing") return reply({ t: "error", error: "This plan no longer exists." });
         if (result.status === "denied") return reply({ t: "ack", opId, status: "rejected", version: -1, error: result.error });
         reply({ t: "ack", opId, status: result.status, version: result.version });
-        if (result.status === "applied") await this.fresh();
-        if (result.status === "applied") this.broadcast({ t: "applied", applied: result.applied, version: result.version });
+        if (result.status === "applied") this.broadcast({ t: "applied", applied: result.applied, version: result.version }, await this.fresh());
         return;
       }
       reply({ t: "error", error: "Unknown message." });

@@ -41,4 +41,31 @@ describe("live money levels", () => {
     expect(older.closed).toBeNull();
     expect(older.epoch).toBe("e2");
   });
+
+  for (const during of ["moneyEpoch", "moneyLevelOf"] as const) {
+    it(`a connection that attaches during ${during} never gets the amount: the cost edit arrives without it, or it is ended first`, async () => {
+      let attach: (() => void) | null = null;
+      const pause = async () => { await new Promise((r) => setTimeout(r, 5)); attach?.(); attach = null; };
+      const core = {
+        moneyEpoch: async () => { if (during === "moneyEpoch") await pause(); return "e2"; },
+        moneyLevelOf: async () => { if (during === "moneyLevelOf") await pause(); return "none"; },
+      } as unknown as PlanRoomCore;
+      const peers: (Peer & { got: string[]; closed: number | null })[] = [];
+      const mk = (userId: string, money: "none" | "wages", epoch: string) => ({ actor: { userId, name: userId }, role: "editor" as const, money, epoch, got: [] as string[], closed: null as number | null, send(m: string) { this.got.push(m); }, close(code: number) { this.closed = code; } });
+      const live = new LiveRoom(core, () => peers.filter((p) => p.closed === null));
+      // An existing connection checked under an older epoch (so its level is worked out again).
+      peers.push(mk("a", "none", "e1"));
+      const late = mk("b", "wages", "e1");
+      attach = () => peers.push(late);
+      const op = { kind: "setField" as const, taskId: "T1", field: "cost" as const, value: { planned: 987654 } };
+      await live.notify({ t: "applied", applied: { seq: 1, env: { opId: "o", clientId: "c", op }, effective: op, actor: { userId: "x", name: "X" }, at: "2027-01-04" }, version: 1 });
+      expect(late.got.join("")).not.toContain("987654");
+      if (during === "moneyLevelOf") {
+        expect(late.got).toHaveLength(1);
+        expect(JSON.parse(late.got[0]!).applied.effective).toEqual({ kind: "setField", taskId: "T1", field: "cost" });
+      }
+      await new Promise((r) => setTimeout(r, 40)); // the re-check that follows
+      expect(late.closed).toBe(4003);
+    });
+  }
 });

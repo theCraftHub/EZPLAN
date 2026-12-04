@@ -3,7 +3,7 @@
  * run the AI features without the network. Markers in the plan steer it:
  *   [refuse]       every request is declined          [refuse-once]  declined once, then answers
  *   [invent]       the report adds a made-up number   [ai-block]     moderation blocks
- *   [mod-refuse]   moderation is declined         [spend]        the report puts the amount spent in a non-Budget section
+ *   [mod-refuse]   moderation is declined         [spend]        the report says "Spent 350 so far." in a non-Budget section
  *   [say:text]     the report has a section saying exactly this text
  * It repeats its suggestions reworded, so "don't suggest this again" is tested against rewording.
  */
@@ -58,7 +58,7 @@ export class FakeEngine implements AiEngine {
         headline: `A steady week: ${facts.percent}% done${facts.planTitle.includes("[invent]") ? " and $5,000 saved" : ""}.`,
         sections: [
           { title: "Done", text: facts.doneSince.length ? facts.doneSince.map((d) => d.title).join(", ") + "." : "Nothing new this week." },
-          ...(facts.planTitle.includes("[spend]") && facts.budget ? [{ title: "Progress", text: `Spent ${facts.budget.actual} so far.` }] : []),
+          ...(facts.planTitle.includes("[spend]") ? [{ title: "Progress", text: "Spent 350 so far." }] : []),
           ...[...facts.planTitle.matchAll(/\[say:([^\]]+)\]/g)].map((m) => ({ title: "Progress", text: `${m[1]}.` })),
         ],
       },
