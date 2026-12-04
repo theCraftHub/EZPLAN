@@ -11,10 +11,12 @@
  * step; without wages, people's hourly rates are left out.
  *
  * Levels change without anyone reconnecting (a grant removed, a department move, a permission or
- * owner change). Before anything goes out, the room compares the plan's "money epoch" (core.moneyEpoch:
- * the company's audit log position, the plan's maker and its budget list) with the one it last saw;
- * when it moved, every connection's level is worked out again and any connection whose level changed
- * is ended (ACCESS_CHANGED), so it reconnects at its new level. Nothing is sent to it before that.
+ * owner change). Each connection keeps the plan's "money epoch" (moneyEpochOf in room.ts: the
+ * company's audit log position, the plan's maker and its budget list) as it was when its level was
+ * worked out. Before anything goes out, the room reads the epoch; every connection with an older one
+ * has its level worked out again, and is ended (ACCESS_CHANGED) when it changed, so it reconnects at
+ * its new level. Nothing is sent to it before that. A level worked out just before an epoch move
+ * (while connecting) carries the old epoch, so it is checked again on its first message.
  */
 import { LIVE_MAX_MESSAGE, messageFor, parseOp, touchesMoney, type Actor, type ClientMessage, type MoneyLevel, type OpEnvelope, type PresencePerson, type ServerMessage } from "@rakuplan/shared";
 import { PlanRoomCore } from "./room";
@@ -28,6 +30,10 @@ export interface Peer {
   role: LiveRole;
   /** How much money this connection may receive; missing means none (connections from before money access). */
   money?: MoneyLevel;
+  /** The plan's money epoch when `money` was worked out (read before it); a different epoch means check again. */
+  epoch?: string;
+  /** Keeps a newer epoch on the connection (hosts that rebuild connections store it with the socket). */
+  setEpoch?(epoch: string): void;
   send(message: string): void;
   /** Ends this connection (access removed or role changed). */
   close?(code: number, reason: string): void;
@@ -82,27 +88,31 @@ export class LiveRoom {
     }
   }
 
-  private epoch: string | null = null;
-
-  /** Ends connections whose money level changed since the room last looked (see the note at the top). */
-  private async fresh(): Promise<Map<string, MoneyLevel> | null> {
-    const peers = this.peers();
-    if (!peers.length) return null;
-    const now = await this.core.moneyEpoch();
-    if (now === this.epoch) return null;
+  /**
+   * Ends connections whose money level changed (see the note at the top). Returns the levels it worked
+   * out again, by person.
+   */
+  private async fresh(): Promise<Map<string, MoneyLevel>> {
     const levels = new Map<string, MoneyLevel>();
+    const peers = this.peers();
+    if (!peers.length) return levels;
+    const now = await this.core.moneyEpoch();
     for (const p of peers) {
+      if (p.epoch === now) continue;
       const id = p.actor.userId;
       if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
       if (levels.get(id) !== (p.money ?? "none")) this.end(p);
+      else {
+        p.epoch = now;
+        p.setEpoch?.(now);
+      }
     }
-    this.epoch = now;
     return levels;
   }
 
   /** This connection's level now (the host may hand us a copy of the connection, so ask by person). */
   private async levelOf(peer: Peer): Promise<MoneyLevel> {
-    return (await this.fresh())?.get(peer.actor.userId) ?? peer.money ?? "none";
+    return (await this.fresh()).get(peer.actor.userId) ?? peer.money ?? "none";
   }
 
   private broadcast(message: ServerMessage, except?: Peer) {

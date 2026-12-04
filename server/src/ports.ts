@@ -37,6 +37,9 @@ export interface User {
 export type ApplyResult = { status: "applied"; applied: Applied; version: number } | { status: "duplicate"; version: number } | { status: "missing" } | { status: "denied"; error: string };
 
 /** Live editing: one room per plan; a room applies edits in order and saves the plan. */
+/** A connection's money level and the plan's money epoch read just before it was worked out (see live.ts). */
+export interface LiveMoney { level: import("@rakuplan/shared").MoneyLevel; epoch: string }
+
 export interface RoomHost {
   /** An edit sent through the HTTP API (also broadcast to the plan's live connections). */
   apply(planId: string, envelope: OpEnvelope, actor: Actor): Promise<ApplyResult>;
@@ -44,7 +47,7 @@ export interface RoomHost {
    * Opens a live connection (WebSocket) for a signed-in person already checked for access.
    * Returns the upgrade response; hosts that upgrade elsewhere return a ticket response.
    */
-  connect(request: Request, planId: string, actor: Actor, role: import("./roles").Role, money: import("@rakuplan/shared").MoneyLevel): Promise<Response>;
+  connect(request: Request, planId: string, actor: Actor, role: import("./roles").Role, money: LiveMoney): Promise<Response>;
   /** Sends a message to everyone connected to the plan. */
   notify(planId: string, message: ServerMessage): Promise<void>;
   /** Ends one person's live connections to the plan (their access changed). */

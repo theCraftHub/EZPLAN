@@ -114,14 +114,8 @@ export class PlanRoomCore {
    * Changes whenever anyone's money level on this plan may have changed: any company change (each is
    * in the company's audit log: permissions, roles, departments, people), the plan's maker, its budget list.
    */
-  async moneyEpoch(): Promise<string> {
-    const r = await this.db.first<{ a: number | null; maker: string; g: string | null }>(
-      `SELECT (SELECT MAX(l.seq) FROM audit_log l WHERE l.org_id = w.org_id) AS a, p.created_by AS maker,
-              (SELECT COUNT(*) || ':' || COALESCE(MAX(added_at), 0) FROM budget_grants g WHERE g.plan_id = p.id) AS g
-       FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`,
-      [this.planId],
-    );
-    return r ? `${r.a ?? 0}|${r.maker}|${r.g ?? ""}` : "";
+  moneyEpoch(): Promise<string> {
+    return moneyEpochOf(this.db, this.planId);
   }
 
   moneyLevelOf(userId: string) {
@@ -138,4 +132,15 @@ export class PlanRoomCore {
     }
     return { version: state.seq, plan: state.plan, restoredForReview: state.restoredForReview };
   }
+}
+
+/** See PlanRoomCore.moneyEpoch. */
+export async function moneyEpochOf(db: Db, planId: string): Promise<string> {
+  const r = await db.first<{ a: number | null; maker: string; g: string | null }>(
+    `SELECT (SELECT MAX(l.seq) FROM audit_log l WHERE l.org_id = w.org_id) AS a, p.created_by AS maker,
+            (SELECT COUNT(*) || ':' || COALESCE(MAX(added_at), 0) FROM budget_grants g WHERE g.plan_id = p.id) AS g
+     FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`,
+    [planId],
+  );
+  return r ? `${r.a ?? 0}|${r.maker}|${r.g ?? ""}` : "";
 }

@@ -2,7 +2,7 @@
  * Cloud connectors (plan section 7b): Cloudflare D1 (SQLite), R2 files, and live rooms in
  * Durable Objects running the same room code as the self-hosted server.
  */
-import type { ApplyResult, Blobs, Db, LiveRole, RoomHost, SqlValue } from "@rakuplan/server";
+import type { ApplyResult, Blobs, Db, LiveMoney, LiveRole, RoomHost, SqlValue } from "@rakuplan/server";
 import type { Actor, MoneyLevel, OpEnvelope, ServerMessage } from "@rakuplan/shared";
 
 export class D1Db implements Db {
@@ -72,6 +72,8 @@ export interface LiveTicket {
   role: LiveRole;
   /** How much money the connection may receive (worked out when it opened). */
   money: MoneyLevel;
+  /** The plan's money epoch for that level; updated when the room checks it again. */
+  epoch?: string;
 }
 
 /** Sends edits and live connections to the plan's Durable Object (one object per plan, worldwide). */
@@ -101,8 +103,8 @@ export class DurableRoomHost implements RoomHost {
     await this.stub(planId).fetch("https://room/kick", { method: "POST", body: JSON.stringify({ planId, userId }) });
   }
 
-  async connect(request: Request, planId: string, actor: Actor, role: LiveRole, money: MoneyLevel): Promise<Response> {
-    const headers = new Headers({ upgrade: "websocket", "x-live": JSON.stringify({ planId, actor, role, money } satisfies LiveTicket) });
+  async connect(request: Request, planId: string, actor: Actor, role: LiveRole, money: LiveMoney): Promise<Response> {
+    const headers = new Headers({ upgrade: "websocket", "x-live": JSON.stringify({ planId, actor, role, money: money.level, epoch: money.epoch } satisfies LiveTicket) });
     return this.stub(planId).fetch("https://room/live", { headers });
   }
 }

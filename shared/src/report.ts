@@ -99,24 +99,39 @@ export function onlyKnownNumbers(text: ReportText, facts: StatusFacts): boolean 
   return true;
 }
 
-const CURRENCY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\b/i;
+const CURRENCY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?[$€£¥₹]|\d\s?(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\b|\b(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\s?\d/i;
+/** A written number, with any grouping or decimal marks inside it: "1,200.50", "1.200,50", "1 200", "1'200". */
+const WRITTEN_NUMBER = /\d(?:[\d.,'’    ]*\d)?/g;
 
 /**
- * True when wording puts money outside the Budget section (headline or another section): a currency
- * amount, or a number equal to one of the budget figures. Status updates are read by everyone on the
- * plan and only the Budget section is hidden from people without budget access, so such wording is
+ * The values a written number can mean, whichever convention it uses: grouping marks dropped
+ * ("1.200" is 1200), or the last "." or "," as the decimal mark ("1.200,50" is 1200.5). In cents.
+ */
+export function numberReadings(written: string): number[] {
+  const digits = (x: string) => x.replace(/[^\d]/g, "");
+  const out = new Set<number>([Number(digits(written)) * 100]);
+  const m = /^(.*)[.,](\d{1,2})$/.exec(written);
+  if (m) out.add(Number(digits(m[1]!) || "0") * 100 + Number(m[2]!.padEnd(2, "0")));
+  return [...out].filter(Number.isFinite);
+}
+
+/**
+ * True when wording puts money outside the Budget section (headline or another section): an amount
+ * marked with a currency, or a number that reads as one of the budget figures under any grouping or
+ * decimal convention ("1.200", "1 200", "1'200", "1,200.00"). `figures`: more money the plan has
+ * (phase totals, wage totals) besides the facts' own. Status updates are read by everyone on the plan
+ * and only the Budget section is hidden from people without budget access, so such wording is
  * replaced by the plain version.
  */
-export function moneyOutsideBudget(text: ReportText, facts: StatusFacts): boolean {
-  const outside = [text.headline, ...text.sections.filter((s) => s.title.trim().toLowerCase() !== "budget").flatMap((s) => [s.title, s.text])].join(" ");
+export function moneyOutsideBudget(text: ReportText, facts: StatusFacts, figures: number[] = []): boolean {
+  const outside = [text.headline, ...text.sections.filter((s) => s.title.trim().toLowerCase() !== "budget").flatMap((s) => [s.title, s.text])].join("\n");
   if (CURRENCY_AMOUNT.test(outside)) return true;
   const b = facts.budget;
-  if (!b) return false;
-  if (b.currency && new RegExp(`\\b${b.currency.replace(/[^A-Za-z]/g, "")}\\b`).test(outside) && /\d/.test(outside)) return true;
-  const figures = new Set([b.planned, b.actual, b.forecast, b.overBy].filter((n) => n > 0).map((n) => Math.round(n * 100)));
-  for (const raw of outside.match(/\d[\d,]*(?:\.\d+)?/g) ?? []) {
-    const n = Number(raw.replace(/,/g, ""));
-    if (Number.isFinite(n) && figures.has(Math.round(n * 100))) return true;
+  if (!b && !figures.length) return false;
+  if (b?.currency && /^[A-Za-z]{3}$/.test(b.currency) && new RegExp(`\\b${b.currency}\\b`, "i").test(outside) && /\d/.test(outside)) return true;
+  const money = new Set([...(b ? [b.planned, b.actual, b.forecast, b.overBy] : []), ...figures].filter((n) => n > 0).map((n) => Math.round(n * 100)));
+  for (const written of outside.match(WRITTEN_NUMBER) ?? []) {
+    if (numberReadings(written.trim()).some((c) => money.has(c))) return true;
   }
   return false;
 }

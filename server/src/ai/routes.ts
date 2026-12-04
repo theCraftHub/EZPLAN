@@ -11,6 +11,8 @@ import {
   filterReview,
   levelPlan,
   moneyOutsideBudget,
+  budgetOf,
+  wageTotalsOf,
   onlyKnownNumbers,
   progressOf,
   statusFacts,
@@ -274,7 +276,15 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     }
     // The AI may only reword: any number not in the facts means the plain version is used.
     // ...and money stays in the Budget section (the only part hidden from people without budget access).
-    const faithful = onlyKnownNumbers(result.value, facts) && !moneyOutsideBudget(result.value, facts);
+    // Every money figure the plan has, besides the totals in the facts: phase totals, the wage-based part, task costs.
+    const priced = budgetOf(planFor(room.plan, money), { rates, time, workWeek });
+    const wages = wageTotalsOf(room.plan, { rates, time, workWeek });
+    const figures = money === "none" ? [] : [
+      ...priced.byPhase.flatMap((p) => [p.planned, p.actual]),
+      ...[...priced.tasks.values()].flatMap((t) => [t.planned ?? 0, t.actual ?? 0]),
+      ...(wages ? [wages.planned, wages.actual, wages.forecast, ...Object.values(wages.byPhase).flatMap((p) => [p.planned, p.actual])] : []),
+    ];
+    const faithful = onlyKnownNumbers(result.value, facts) && !moneyOutsideBudget(result.value, facts, figures);
     for (const r of attempts) await svc.log(user, a.workspace_id, id, "report", r, r.ok && !faithful ? "rejected" : undefined);
     if (!faithful) return c.json({ facts, text: template, source: "template", note: onlyKnownNumbers(result.value, facts) ? "The AI wording put money outside the Budget section, so the plain version is shown." : "The AI wording added numbers that aren't in the plan, so the plain version is shown." });
     return c.json({ facts, text: result.value, source: "ai", usage: await svc.usage(a.workspace_id, user.id) });

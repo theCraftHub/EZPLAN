@@ -85,3 +85,14 @@ describe("Anthropic adapter", () => {
     expect(content.split(tag)).toHaveLength(3); // only our own opening and closing markers
   });
 });
+
+describe("report prompt and money", () => {
+  it("keeps money in the Budget section, and asks for none without budget facts", async () => {
+    const { REPORT_SYSTEM, reportMessage } = await import("../src/ai/prompts");
+    expect(REPORT_SYSTEM).toMatch(/only in a section titled exactly "Budget"/);
+    expect(REPORT_SYSTEM).not.toContain("—");
+    const base = { planTitle: "P", today: "2027-01-04", since: "2026-12-28", rag: "green", health: "On track", percent: 0, doneCount: 0, countedTasks: 1, finish: "2027-01-05", forecastFinish: null, baselineVarianceDays: null, doneSince: [], slipped: [], comingUp: [], overdue: [], milestones: [] } as unknown as import("@rakuplan/shared").StatusFacts;
+    expect(reportMessage("M", { ...base, budget: { currency: "EUR", planned: 1, actual: 1, forecast: 1, overBy: 0 } })).toMatch(/only in the Budget section/);
+    expect(reportMessage("M", base)).toMatch(/write no Budget section and mention no money/);
+  });
+});

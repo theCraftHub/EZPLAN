@@ -297,7 +297,9 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       // A large workspace: ending everyone's connections is one call to the room, not one per member.
       await host.sql!(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100) INSERT INTO users (id, name, email, created_at) SELECT 'u-many-' || i, 'Many ' || i, 'many' || i || '@redact.test', 0 FROM n`);
       await host.sql!(`INSERT INTO members (workspace_id, user_id, role) SELECT ?, id, 'viewer' FROM users WHERE id LIKE 'u-many-%'`, [ws]);
+      await req("POST", "/api/test/room-calls", {}, OWNER); // start counting from here
       expect((await req("PUT", `/api/plans/${plan}/budget-access`, { grants: { users: [], departments: [] } }, OWNER)).status).toBe(200);
+      expect((await req("POST", "/api/test/room-calls", {}, OWNER)).body).toEqual({ kickAll: 1 });
       expect(await c.closedBy).toBe(4003);
       const again = await connect(BUD);
       again.send({ t: "hello" });
@@ -385,6 +387,18 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       expect(r.status).toBe(200);
       expect(r.body.source).toBe("template");
       expect(r.body.note).toMatch(/Budget section/);
+      // Budget figures written in any convention outside Budget fall back too; other numbers don't.
+      await host.sql!(`INSERT INTO ai_allowances (workspace_id, user_id, monthly_checks, monthly_reports, set_by, set_at) VALUES (?, 'u-ro', 50, 50, 'u-ro', 0)`, [ws]);
+      const euro = (say: string) => PLAN.replace("Sentinel fit-out", `Euro [say:${say}]`).replace("currency: USD", "currency: EUR").replace("cost: 987654", "cost: 98765/1200");
+      for (const say of ["Spent 1.200 so far", "Planned 98.765 in all", "Spent 1 200 so far", "Spent 1'200 so far", "Spent €1.200,00 so far"]) {
+        const pid = (await req("POST", "/api/plans", { workspaceId: ws, text: euro(say) }, OWNER)).body.id as string;
+        const rr = await req("POST", `/api/plans/${pid}/report`, { ai: true }, OWNER);
+        expect([say, rr.status, rr.body.source]).toEqual([say, 200, "template"]);
+      }
+      const fine = (await req("POST", "/api/plans", { workspaceId: ws, text: euro("3 tasks left") }, OWNER)).body.id as string;
+      const ok = await req("POST", `/api/plans/${fine}/report`, { ai: true }, OWNER);
+      expect(ok.body.source).toBe("ai");
+      expect(JSON.stringify(ok.body.text)).toContain("3 tasks left");
       // Without the marker the AI wording is used.
       const plain = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend calmly").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
       expect((await req("POST", `/api/plans/${plain}/report`, { ai: true }, OWNER)).body.source).toBe("ai");

@@ -41,10 +41,10 @@ import {
 import { userFromTestHeader } from "./auth";
 import { migrate } from "./migrations";
 import { finishLogin, SignInError, startLogin, userForSignIn } from "./oidc";
-import { loadRoom, newRoomJson } from "./room";
+import { loadRoom, moneyEpochOf, newRoomJson } from "./room";
 import { EMAIL_RE, INVITE_DAYS, inviteProblem, maskEmail, PLAN_ROLES, strongest, type InviteRow, type PlanRole } from "./invites";
 import { createSession, endAllSessions, endSession, randomToken, sha256, SESSION_COOKIE, SESSION_DAYS, userForSession } from "./sessions";
-import type { Ports, User } from "./ports";
+import type { Ports, RoomHost, User } from "./ports";
 import { aiService, registerAiRoutes } from "./ai/routes";
 import { registerAiAdminRoutes } from "./ai/admin";
 import { isPlatformAdmin, registerSafetyRoutes } from "./safety";
@@ -80,7 +80,11 @@ type Vars = { Variables: { user: User } };
 const MAX_BODY_CHARS = 1_000_000;
 
 export function createApp(ports: Ports) {
-  const { db, rooms, clock } = ports;
+  const { db, clock } = ports;
+  // Tests only: every call to the live rooms is counted (on the Worker each is a request to a
+  // Durable Object, so tests can check that large changes make one call, not one per person).
+  const roomCalls: Record<string, number> = {};
+  const rooms: RoomHost = ports.testAuth ? countedRooms(ports.rooms, roomCalls) : ports.rooms;
   // Migrations run once per process (self-hosted) or per isolate (cloud) before the first request.
   let ready: Promise<unknown> | null = null;
   const ensureReady = () => (ready ??= migrate(db, clock.now()).catch((e) => ((ready = null), Promise.reject(e))));
@@ -321,6 +325,7 @@ export function createApp(ports: Ports) {
     return c.json({ following: b?.following === true });
   });
   // Tests only: a route that fails, so error logging can be tested end to end.
+  if (ports.testAuth) app.post("/api/test/room-calls", (c) => { const out = { ...roomCalls }; for (const k of Object.keys(roomCalls)) delete roomCalls[k]; return c.json(out); });
   if (ports.testAuth) app.get("/api/test/fail", () => { throw new Error("Test failure for ana@example.com with token abcdefghijklmnopqrstuvwxyz123456"); });
   registerSafetyCaseRoutes(app, { db, clock, config, ...(ports.mail ? { mail: ports.mail } : {}) });
   registerCollabRoutes(app, {
@@ -374,6 +379,12 @@ export function createApp(ports: Ports) {
   /** Time logged on a plan, for budgets (hours by task). */
   async function timeEntries(planId: string) {
     return (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [planId])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
+  }
+
+  /** A live connection's money level, with the epoch read first (a move after it gets checked again). */
+  async function liveMoney(planId: string, userId: string, a: Parameters<typeof moneyLevel>[3]) {
+    const epoch = await moneyEpochOf(db, planId);
+    return { level: await moneyLevel(db, planId, userId, a), epoch };
   }
 
   /** Ends everyone's live connections to a plan (one call to its room); they reconnect with their access as it is now. */
@@ -1110,7 +1121,7 @@ export function createApp(ports: Ports) {
     const id = c.req.param("id");
     const a = await access(id, user.id);
     if (!a) return c.json(notFound, 404);
-    return rooms.connect(c.req.raw, id, { userId: user.id, name: user.name, ...(a.role === "manager" ? { approveAny: true } : {}) }, a.role, await moneyLevel(db, id, user.id, a));
+    return rooms.connect(c.req.raw, id, { userId: user.id, name: user.name, ...(a.role === "manager" ? { approveAny: true } : {}) }, a.role, await liveMoney(id, user.id, a));
   });
 
   app.get("/api/plans/:id/export", async (c) => {
@@ -1146,6 +1157,18 @@ export function createApp(ports: Ports) {
   });
 
   return Object.assign(app, { runScheduled });
+}
+
+/** TESTS ONLY: the rooms with every call counted by method. */
+function countedRooms(inner: RoomHost, calls: Record<string, number>): RoomHost {
+  const count = (k: string) => { calls[k] = (calls[k] ?? 0) + 1; };
+  return {
+    apply: (...a) => (count("apply"), inner.apply(...a)),
+    connect: (...a) => (count("connect"), inner.connect(...a)),
+    notify: (...a) => (count("notify"), inner.notify(...a)),
+    kick: (...a) => (count("kick"), inner.kick(...a)),
+    kickAll: (...a) => (count("kickAll"), inner.kickAll(...a)),
+  };
 }
 
 /** A short excerpt of a plan for the safety review queue (only what's needed to judge it). */

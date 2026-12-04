@@ -73,5 +73,12 @@ describe("money redaction", () => {
     expect(moneyOutsideBudget(r("Fine.", ["Done", "Paid 1,200 to the tiler."]), facts)).toBe(true);
     expect(moneyOutsideBudget(r("Saved $5 on paint."), { } as StatusFacts)).toBe(true);
     expect(moneyOutsideBudget(r("Over by 100 USD."), facts)).toBe(true);
+    // Any grouping or decimal convention, and other money figures the caller passes (phase or wage totals).
+    const eur = { budget: { currency: "EUR", planned: 98765, actual: 1200, forecast: 98765, overBy: 0 } } as StatusFacts;
+    for (const say of ["Spent 1.200 so far.", "Planned 98.765 in all.", "Spent 1 200 so far.", "Spent 1'200 so far.", "Spent 1\u202f200.", "Spent \u20ac1.200,00 so far.", "Spent 1.200,00 so far.", "Spent 1,200.00."]) {
+      expect([say, moneyOutsideBudget(r("Fine.", ["Progress", say]), eur)]).toEqual([say, true]);
+    }
+    expect(moneyOutsideBudget(r("Fine.", ["Progress", "3 tasks left, 40% done."]), eur)).toBe(false);
+    expect(moneyOutsideBudget(r("Fine.", ["Progress", "Phase one at 4.500."]), eur, [4500])).toBe(true);
   });
 });
