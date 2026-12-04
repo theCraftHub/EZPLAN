@@ -8,7 +8,8 @@ import type { Context, Hono } from "hono";
 import type { Plan } from "@rakuplan/shared";
 import type { Db, Clock, User } from "./ports";
 import { randomToken, sha256 } from "./sessions";
-import { audit, companyOf, orgRole } from "./orgs";
+import { audit, companyOf } from "./orgs";
+import { hasPermission, permissionsOf } from "./permissions";
 import { loadRoom } from "./room";
 
 const DAY = 86_400_000;
@@ -42,8 +43,9 @@ async function mayShare(db: Db, a: NonNullable<Access>, user: User): Promise<str
   if (!a.canShare) return "Only people in this plan's workspace can share it.";
   const company = await companyOf(db, a.workspace_id);
   if (!company) return null;
-  const mine = await orgRole(db, company.orgId, user.id);
-  const admin = mine === "owner" || mine === "admin";
+  // Holders of share.links (Owners, Super Admins, Admins by default) may always; others follow the rules.
+  const mine = await permissionsOf(db, company.orgId, user.id);
+  const admin = hasPermission(mine, "share.links");
   if (company.rules.outsideInvites === "admins" && !admin) return `${company.name} only lets Owners and Admins make share links.`;
   if (company.rules.outsideInvites === "managers" && !admin && a.ws_role !== "manager") return `${company.name} only lets managers make share links.`;
   return null;

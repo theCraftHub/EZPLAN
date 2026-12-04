@@ -6,7 +6,7 @@
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, ClipboardCopy, LayoutGrid, Menu, RotateCcw, Search, X } from "lucide-react";
-import { BRAND } from "@rakuplan/shared";
+import { BRAND, ROLE_WORKSPACES } from "@rakuplan/shared";
 import { api, ApiError, type BulkAction, type BulkResult, type Me, type OrgDetail, type OrgPerson, type OrgRole } from "../../lib/api";
 import { plural, shortDate } from "../../lib/format";
 import { Link, useRouter } from "../../lib/router";
@@ -360,7 +360,7 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
           <div className="flex flex-wrap items-end gap-2">
             <strong className="mr-auto self-center text-[15px]">{plural(chosen.length, "person", "people")} selected</strong>
             <label className="flex flex-col gap-1.5 text-sm font-semibold">Change<select aria-label="Change" value={action} onChange={(e) => { setAction(e.target.value as BulkAction); setValue(""); setRunning(null); }} className={input}>{ACTIONS.filter((a) => org.can.people || a.key === "resend").map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}</select></label>
-            {action === "role" && <label className="flex flex-col gap-1.5 text-sm font-semibold">New role<select aria-label="New role" value={value} onChange={(e) => setValue(e.target.value)} className={input}><option value="">Choose</option>{(["member", "admin", "finance_admin", "dept_admin", "helpdesk", "auditor", "guest", ...(org.role === "owner" ? ["owner"] : [])] as OrgRole[]).map((r) => <option key={r} value={r}>{ROLE_WORD[r]}</option>)}</select></label>}
+            {action === "role" && <label className="flex flex-col gap-1.5 text-sm font-semibold">New role<select aria-label="New role" value={value} onChange={(e) => setValue(e.target.value)} className={input}><option value="">Choose</option>{(["member", "super_admin", "admin", "finance_admin", "security_admin", "pmo", "dept_admin", "helpdesk", "auditor", "guest"] as OrgRole[]).map((r) => <option key={r} value={r}>{ROLE_WORD[r]}</option>)}</select></label>}
             {action === "department" && <label className="flex flex-col gap-1.5 text-sm font-semibold">Department<input value={value} onChange={(e) => setValue(e.target.value)} list="departments" placeholder="Empty clears it" className={input} /><datalist id="departments">{departments.map((d) => <option key={d} value={d} />)}</datalist></label>}
             {action === "workspace" && <label className="flex flex-col gap-1.5 text-sm font-semibold">Workspace<select aria-label="Workspace" value={value} onChange={(e) => setValue(e.target.value)} className={input}><option value="">Choose</option>{org.workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></label>}
             <Button disabled={(needsValue && action !== "department" && !value)} onClick={() => setRunning({ action, ids: chosen, ...(needsValue ? { value } : {}) })}>Preview</Button>
@@ -438,7 +438,8 @@ function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; user
               <dt className="text-ink-2">Role</dt><dd className="m-0">{ROLE_WORD[p.role]}</dd>
               <dt className="text-ink-2">Status</dt><dd className="m-0">{STATUS_WORD[p.status]}</dd>
               <dt className="text-ink-2">Department</dt><dd className="m-0">{p.department ?? "None"}</dd>
-              <dt className="text-ink-2">Workspaces</dt><dd className="m-0">{p.workspaces.map((w) => ws.get(w)).filter(Boolean).join(", ") || (p.role === "owner" || p.role === "admin" ? "All" : "None")}</dd>
+              {p.customRole && <><dt className="text-ink-2">Custom role</dt><dd className="m-0">{p.customRole}</dd></>}
+              <dt className="text-ink-2">Workspaces</dt><dd className="m-0">{p.workspaces.map((w) => ws.get(w)).filter(Boolean).join(", ") || (ROLE_WORKSPACES[p.role] === "manageAll" ? "All" : "None")}</dd>
               <dt className="text-ink-2">Joined</dt><dd className="m-0">{p.joinedAt ? shortDate(new Date(p.joinedAt).toISOString().slice(0, 10)) : "Not yet"}</dd>
               <dt className="text-ink-2">Last active</dt><dd className="m-0">{lastActive(p.lastActiveAt)}</dd>
               <dt className="text-ink-2">Signed in on</dt><dd className="m-0">{plural(d.sessions, "device")}</dd>

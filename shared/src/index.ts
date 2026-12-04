@@ -26,3 +26,4 @@ export * from "./holidays";
 export * from "./ics";
 export * from "./budget";
 export * from "./whatif";
+export * from "./permissions";

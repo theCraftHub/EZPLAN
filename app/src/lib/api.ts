@@ -1,5 +1,5 @@
 /** Calls to our own server. Every change is JSON, which the server requires (blocks cross-site forms). */
-import type { AiReview, MasterPart, Op, PersonAvailability, Plan, PlanCheckResult, ReportText, StatusFacts, SuggestionKind, WorkWeek } from "@rakuplan/shared";
+import type { AiReview, MasterPart, Op, PermissionKey, PersonAvailability, Plan, PlanCheckResult, ReportText, RoleKey, StatusFacts, SuggestionKind, WorkWeek } from "@rakuplan/shared";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly body: unknown) {
@@ -351,12 +351,12 @@ export const api = {
 };
 
 // ---------------------------------------------------------------- companies (step L)
-export type OrgRole = "owner" | "admin" | "finance_admin" | "dept_admin" | "helpdesk" | "auditor" | "member" | "guest";
+export type OrgRole = RoleKey;
 export type OnboardingStep = "company" | "domain" | "people" | "rules" | "first" | "live";
 export type RulePreset = "standard" | "strict" | "open";
 export interface OrgRules { preset: RulePreset; outsideInvites: "anyone" | "managers" | "admins"; exports: "everyone" | "admins"; guestDays: number | null }
-export interface OrgInviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string }
-export interface OrgInviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; ok: boolean; problem?: string }
+export interface OrgInviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[] }
+export interface OrgInviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added?: PermissionKey[]; ok: boolean; problem?: string }
 export interface Onboarding { step?: OnboardingStep; email?: string; people?: OrgInviteRequest[]; firstPlanId?: string | null; done?: boolean; liveAt?: number }
 export interface OrgDetail {
   id: string; name: string; industry: string | null; role: OrgRole;
@@ -365,10 +365,13 @@ export interface OrgDetail {
   rules: OrgRules; onboarding: Onboarding;
   domains: { domain: string; record: string; verified: boolean; verifiedAt: number | null }[];
   stats: { active: number; invited: number; expired: number; deactivated: number; activeThisWeek: number; admins: number; reclaimable: number; departments: { name: string | null; people: number }[] };
-  can: { settings: boolean; seats: boolean; people: boolean; support: boolean; audit: boolean; wages?: boolean };
+  can: { settings: boolean; seats: boolean; people: boolean; support: boolean; audit: boolean; wages?: boolean; workspaces?: boolean; permissions?: PermissionKey[] };
+  customRole?: { id: string; name: string } | null;
 }
 export interface OrgPerson {
   id: string; kind: "person" | "invite"; name: string; email: string; role: OrgRole;
+  /** A custom role in place of the role's defaults (its name), and permissions added or removed. */
+  customRole?: string | null; added?: string[]; removed?: string[];
   status: "active" | "invited" | "expired" | "deactivated";
   department: string | null; workspaces: string[]; source: string;
   joinedAt: number | null; lastActiveAt: number | null; seat: boolean;

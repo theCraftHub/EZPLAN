@@ -44,7 +44,10 @@ const SYNONYMS: Record<PeopleColumn, string[]> = {
 const ROLE_WORDS: Record<string, string> = {
   owner: "owner",
   admin: "admin", administrator: "admin",
+  "super admin": "super_admin", superadmin: "super_admin", "global admin": "super_admin",
   "finance admin": "finance_admin", finance: "finance_admin", payroll: "finance_admin",
+  "security admin": "security_admin", security: "security_admin",
+  pmo: "pmo", "project office": "pmo", "project management office": "pmo",
   "department admin": "dept_admin", "dept admin": "dept_admin", manager: "dept_admin", "team admin": "dept_admin",
   helpdesk: "helpdesk", "help desk": "helpdesk", support: "helpdesk",
   auditor: "auditor",
@@ -52,9 +55,11 @@ const ROLE_WORDS: Record<string, string> = {
   guest: "guest", contractor: "guest", external: "guest",
 };
 
+const roleKey = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+
 /** An org role from what someone typed ("Admin", "Manager", "editor"), or null. */
 export function roleFromText(text: string): string | null {
-  return ROLE_WORDS[text.trim().toLowerCase().replace(/\s+/g, " ")] ?? null;
+  return ROLE_WORDS[roleKey(text)] ?? null;
 }
 
 /** Splits CSV-style text into rows, honouring quotes (which may hold delimiters and line breaks). */

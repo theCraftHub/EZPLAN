@@ -267,14 +267,19 @@ export const MIGRATIONS: Migration[] = [
   },
   {
     id: 26,
-    name: "money access: the Finance Admin company role, and who else may see each plan's budget",
+    name: "company permissions: roles as default sets, per-person added and removed permissions, custom roles; budget grants",
     statements: [
-      // SQLite can't change a CHECK constraint in place: rebuild org_members with the new role, keeping every row.
-      `CREATE TABLE org_members_new (org_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'finance_admin', 'dept_admin', 'helpdesk', 'auditor', 'member', 'guest')), status TEXT NOT NULL CHECK (status IN ('active', 'deactivated')), department TEXT, workspaces TEXT NOT NULL, source TEXT NOT NULL, joined_at INTEGER NOT NULL, last_active_at INTEGER, deactivated_at INTEGER, PRIMARY KEY (org_id, user_id))`,
+      // New roles in the CHECK: SQLite can't change one in place, so rebuild org_members, keeping every row.
+      `CREATE TABLE org_members_new (org_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK (role IN ('owner', 'super_admin', 'admin', 'finance_admin', 'security_admin', 'pmo', 'dept_admin', 'helpdesk', 'auditor', 'member', 'guest')), status TEXT NOT NULL CHECK (status IN ('active', 'deactivated')), department TEXT, workspaces TEXT NOT NULL, source TEXT NOT NULL, joined_at INTEGER NOT NULL, last_active_at INTEGER, deactivated_at INTEGER, added TEXT NOT NULL DEFAULT '[]', removed TEXT NOT NULL DEFAULT '[]', custom_role TEXT, PRIMARY KEY (org_id, user_id))`,
       `INSERT INTO org_members_new (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at) SELECT org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, deactivated_at FROM org_members`,
       `DROP TABLE org_members`,
       `ALTER TABLE org_members_new RENAME TO org_members`,
       `CREATE INDEX org_members_user ON org_members(user_id)`,
+      // Extra permissions an invite carries (given when the person joins).
+      `ALTER TABLE org_invites ADD COLUMN added TEXT NOT NULL DEFAULT '[]'`,
+      // Custom roles: named bundles of permissions, optionally limited to the holder's department.
+      `CREATE TABLE org_roles (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), name TEXT NOT NULL, permissions TEXT NOT NULL, limited INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE INDEX org_roles_org ON org_roles(org_id)`,
       // kind 'user': value is a user id; kind 'department': a department name (company plans only).
       `CREATE TABLE budget_grants (plan_id TEXT NOT NULL REFERENCES plans(id), kind TEXT NOT NULL CHECK (kind IN ('user', 'department')), value TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (plan_id, kind, value))`,
     ],

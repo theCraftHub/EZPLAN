@@ -1,48 +1,59 @@
 /**
- * Who can see a plan's budget (money access). Always: the plan's own managers (its maker, people
- * made manager of that plan, and the manager of a personal workspace) and the plan company's Owner
- * and Finance Admins. Company Admins manage every workspace, but that alone doesn't count. Plus the
- * people and, on company plans, whole departments chosen per plan. Everyone else gets no money
- * from the server and can't write it; this module answers the question, other code acts on it.
+ * Who can see a plan's budget (money access). Always: the plan's own managers (its maker, and the
+ * manager of a personal workspace) and, on company plans, holders of `finance.budgets` (the Owner
+ * and Finance Admins by default). Company Admins and Department admins manage workspaces through
+ * their role, but that alone doesn't count. Plus the people and, on company plans, whole departments
+ * chosen per plan. The list is managed by the plan's own managers and `finance.budgetAccess` holders. Everyone else gets no money from the server and can't write it; this module answers the
+ * question, other code acts on it.
  */
 import type { Hono } from "hono";
 import type { Clock, Db, User } from "./ports";
 import type { Role } from "./roles";
-import { audit, can, orgRole } from "./orgs";
+import { audit } from "./orgs";
+import { everyonesPermissions, hasPermission, permissionsOf } from "./permissions";
 
 export interface BudgetGrants { users: { id: string; name: string }[]; departments: string[] }
 
-type PlanRow = { workspace_id: string; created_by: string; title: string; org_id: string | null };
+/** What the checks need to know about the plan (access() already has all of it). */
+export interface BudgetPlan { workspace_id: string; created_by: string; title: string; org_id: string | null; ws_role?: Role | null }
 const planOf = (db: Db, planId: string) =>
-  db.first<PlanRow>(`SELECT p.workspace_id, p.created_by, p.title, w.org_id FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`, [planId]);
+  db.first<BudgetPlan>(`SELECT p.workspace_id, p.created_by, p.title, w.org_id FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`, [planId]);
 
-/** The plan's own managers: its maker, someone made manager of this plan, or a personal workspace's manager. */
-async function ownManager(db: Db, planId: string, p: PlanRow, userId: string): Promise<boolean> {
+/** Department names compare ignoring case and extra spaces ("Field  Ops" is "field ops"). */
+export const deptKey = (s: string | null | undefined) => (s ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+const tidyDept = (s: string) => s.trim().replace(/\s+/g, " ");
+
+/** The plan's own managers: its maker, or the manager of a personal workspace. */
+async function ownManager(db: Db, p: BudgetPlan, userId: string): Promise<boolean> {
   if (p.created_by === userId) return true;
-  if (await db.first(`SELECT 1 AS x FROM plan_members WHERE plan_id = ? AND user_id = ? AND role = 'manager'`, [planId, userId])) return true;
   // In a company workspace, managers come from company roles (Admins manage them all): not counted.
-  return !p.org_id && !!(await db.first(`SELECT 1 AS x FROM members WHERE workspace_id = ? AND user_id = ? AND role = 'manager'`, [p.workspace_id, userId]));
+  if (p.org_id) return false;
+  if (p.ws_role !== undefined) return p.ws_role === "manager";
+  return !!(await db.first(`SELECT 1 AS x FROM members WHERE workspace_id = ? AND user_id = ? AND role = 'manager'`, [p.workspace_id, userId]));
 }
 
 /** What a person may do with a plan's budget; the caller has already checked they can open the plan. */
-async function budgetRights(db: Db, planId: string, userId: string): Promise<{ see: boolean; manage: boolean; plan: PlanRow | null }> {
-  const p = await planOf(db, planId);
-  if (!p) return { see: false, manage: false, plan: null };
-  const role = p.org_id ? await orgRole(db, p.org_id, userId) : null;
-  if ((await ownManager(db, planId, p, userId)) || can.seeAllBudgets(role)) return { see: true, manage: true, plan: p };
-  if (await db.first(`SELECT 1 AS x FROM budget_grants WHERE plan_id = ? AND kind = 'user' AND value = ?`, [planId, userId])) return { see: true, manage: false, plan: p };
-  const dept = p.org_id
-    ? await db.first(
-        `SELECT 1 AS x FROM budget_grants g JOIN org_members om ON om.org_id = ? AND om.user_id = ? AND om.status = 'active' AND lower(trim(om.department)) = lower(g.value) WHERE g.plan_id = ? AND g.kind = 'department'`,
-        [p.org_id, userId, planId],
-      )
-    : null;
-  return { see: !!dept, manage: false, plan: p };
+async function budgetRights(db: Db, planId: string, userId: string, p: BudgetPlan): Promise<{ see: boolean; manage: boolean }> {
+  if (await ownManager(db, p, userId)) return { see: true, manage: true };
+  const company = p.org_id ? await permissionsOf(db, p.org_id, userId) : null;
+  const manage = hasPermission(company, "finance.budgetAccess");
+  if (manage || hasPermission(company, "finance.budgets")) return { see: true, manage };
+  if (await db.first(`SELECT 1 AS x FROM budget_grants WHERE plan_id = ? AND kind = 'user' AND value = ?`, [planId, userId])) return { see: true, manage: false };
+  if (!p.org_id) return { see: false, manage: false };
+  // Departments belong to the plan's company: the same name in another company doesn't count.
+  const mine = await db.first<{ department: string | null }>(`SELECT department FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active'`, [p.org_id, userId]);
+  if (!deptKey(mine?.department)) return { see: false, manage: false };
+  const granted = await db.all<{ value: string }>(`SELECT value FROM budget_grants WHERE plan_id = ? AND kind = 'department'`, [planId]);
+  return { see: granted.some((g) => deptKey(g.value) === deptKey(mine!.department)), manage: false };
 }
 
-/** Whether this person sees the plan's money (costs, totals, rates). */
-export async function canSeeBudget(db: Db, planId: string, userId: string): Promise<boolean> {
-  return (await budgetRights(db, planId, userId)).see;
+/**
+ * Whether this person sees the plan's money (costs, totals, rates). Pass the row access() returned
+ * to skip looking the plan up again. The caller has already checked they can open the plan.
+ */
+export async function canSeeBudget(db: Db, planId: string, userId: string, plan?: BudgetPlan): Promise<boolean> {
+  const p = plan ?? (await planOf(db, planId));
+  return p ? (await budgetRights(db, planId, userId, p)).see : false;
 }
 
 /** The people and departments added to a plan's budget, by name. */
@@ -56,52 +67,78 @@ export interface BudgetAccessDeps {
   db: Db;
   clock: Clock;
   notFound: { error: string };
-  access: (planId: string, userId: string) => Promise<{ role: Role } | null>;
+  access: (planId: string, userId: string) => Promise<BudgetPlan | null>;
 }
 
-const MAX_USERS = 500;
-const MAX_DEPARTMENTS = 100;
+const MAX_USERS = 1000;
+const MAX_DEPARTMENTS = 200;
+
+/** The grants as sent: `users` as ids or { id }, `departments` as names. Null when malformed. */
+function readGrants(b: unknown): { userIds: string[]; departments: string[] } | null {
+  const g = (b as { grants?: { users?: unknown; departments?: unknown } } | null)?.grants;
+  if (!g || !Array.isArray(g.users) || !Array.isArray(g.departments)) return null;
+  const userIds: string[] = [];
+  for (const u of g.users as unknown[]) {
+    const id = typeof u === "string" ? u : u && typeof u === "object" ? (u as { id?: unknown }).id : undefined;
+    if (typeof id !== "string" || !id || id.length > 100) return null;
+    if (!userIds.includes(id)) userIds.push(id);
+  }
+  const departments: string[] = [];
+  for (const dep of g.departments as unknown[]) {
+    if (typeof dep !== "string" || !tidyDept(dep) || dep.length > 100) return null;
+    departments.push(tidyDept(dep));
+  }
+  return { userIds, departments };
+}
 
 export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User } }>, d: BudgetAccessDeps) {
   const { db, clock } = d;
-  const always = (p: PlanRow) => (p.org_id ? ["Plan managers", "Owner", "Finance admins"] : ["Plan managers"]);
+  // Who always sees it: the plan's managers, and by name everyone who sees every company budget.
+  const always = async (p: BudgetPlan) => {
+    if (!p.org_id) return ["Plan managers"];
+    const ids = (await everyonesPermissions(db, p.org_id)).filter((m) => hasPermission(m, "finance.budgets")).map((m) => m.userId);
+    const names = ids.length ? (await db.all<{ name: string }>(`SELECT name FROM users WHERE id IN (SELECT value FROM json_each(?)) ORDER BY lower(name)`, [JSON.stringify(ids)])).map((u) => u.name) : [];
+    return ["Plan managers", ...names];
+  };
 
   app.get("/api/plans/:id/budget-access", async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
-    if (!(await d.access(id, user.id))) return c.json(d.notFound, 404);
-    const r = await budgetRights(db, id, user.id);
-    if (!r.plan) return c.json(d.notFound, 404);
+    const a = await d.access(id, user.id);
+    if (!a) return c.json(d.notFound, 404);
+    const r = await budgetRights(db, id, user.id, a);
     if (!r.see) return c.json({ error: "Only people who can see this plan's budget can see who else can." }, 403);
-    return c.json({ canManage: r.manage, grants: await budgetGrants(db, id), always: always(r.plan) });
+    return c.json({ canManage: r.manage, grants: await budgetGrants(db, id), always: await always(a) });
   });
 
   app.put("/api/plans/:id/budget-access", async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
-    if (!(await d.access(id, user.id))) return c.json(d.notFound, 404);
-    const r = await budgetRights(db, id, user.id);
-    if (!r.plan) return c.json(d.notFound, 404);
-    if (!r.manage) return c.json({ error: "Only the plan's managers, the company's Owner and Finance admins can change who sees the budget." }, 403);
-    const p = r.plan;
-    const b = await c.req.json<{ grants?: { users?: unknown; departments?: unknown } }>().catch(() => null);
-    const g = b?.grants;
-    if (!g || !Array.isArray(g.users) || !Array.isArray(g.departments)) return c.json({ error: "Send the people and departments who can see the budget." }, 400);
-    if (g.users.length > MAX_USERS || g.departments.length > MAX_DEPARTMENTS) return c.json({ error: `Add up to ${MAX_USERS} people and ${MAX_DEPARTMENTS} departments.` }, 400);
+    const a = await d.access(id, user.id);
+    if (!a) return c.json(d.notFound, 404);
+    if (!(await budgetRights(db, id, user.id, a)).manage) return c.json({ error: "Only the plan's managers and people who manage budget access can change who sees the budget." }, 403);
+    const g = readGrants(await c.req.json().catch(() => null));
+    if (!g) return c.json({ error: "Send the people (by id) and department names who can see the budget." }, 400);
+    if (g.userIds.length > MAX_USERS || g.departments.length > MAX_DEPARTMENTS) return c.json({ error: `Add up to ${MAX_USERS} people and ${MAX_DEPARTMENTS} departments.` }, 400);
 
-    const userIds = [...new Set((g.users as unknown[]).map((u) => (typeof u === "string" ? u : u && typeof u === "object" ? (u as { id?: unknown }).id : null)).filter((u): u is string => typeof u === "string" && !!u))];
-    for (const uid of userIds) {
-      if (!(await d.access(id, uid))) return c.json({ error: "Someone you added can't open this plan. Share the plan with them first." }, 400);
+    // Everyone added must be able to open the plan: one query for the whole list.
+    if (g.userIds.length) {
+      const ids = JSON.stringify(g.userIds);
+      const ok = Number((await db.first<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM json_each(?) j WHERE EXISTS (SELECT 1 FROM members m WHERE m.workspace_id = ? AND m.user_id = j.value)
+           OR EXISTS (SELECT 1 FROM plan_members pm WHERE pm.plan_id = ? AND pm.user_id = j.value AND (pm.expires_at IS NULL OR pm.expires_at > ?))`,
+        [ids, a.workspace_id, id, clock.now()],
+      ))?.n ?? 0);
+      if (ok !== g.userIds.length) return c.json({ error: "Someone you added can't open this plan. Share the plan with them first." }, 400);
     }
-    const typed = (g.departments as unknown[]).filter((x): x is string => typeof x === "string").map((x) => x.trim().replace(/\s+/g, " ").slice(0, 60)).filter(Boolean);
     const departments: string[] = [];
-    if (typed.length) {
-      if (!p.org_id) return c.json({ error: "Departments are for company plans. Add people by name instead." }, 400);
-      const known = (await db.all<{ department: string }>(`SELECT DISTINCT trim(department) AS department FROM org_members WHERE org_id = ? AND status = 'active' AND department IS NOT NULL AND trim(department) != ''`, [p.org_id])).map((x) => x.department);
-      for (const t of typed) {
-        const match = known.find((k) => k.toLowerCase() === t.toLowerCase());
+    if (g.departments.length) {
+      if (!a.org_id) return c.json({ error: "Departments are for company plans. Add people by name instead." }, 400);
+      const known = (await db.all<{ department: string }>(`SELECT DISTINCT department FROM org_members WHERE org_id = ? AND status = 'active' AND department IS NOT NULL`, [a.org_id])).map((x) => tidyDept(x.department)).filter(Boolean);
+      for (const t of g.departments) {
+        const match = known.find((k) => deptKey(k) === deptKey(t));
         if (!match) return c.json({ error: `No one in the company is in a department called "${t}".` }, 400);
-        if (!departments.some((x) => x.toLowerCase() === match.toLowerCase())) departments.push(match);
+        if (!departments.some((x) => deptKey(x) === deptKey(match))) departments.push(match);
       }
     }
 
@@ -109,17 +146,18 @@ export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User }
     const now = clock.now();
     await db.batch([
       { sql: `DELETE FROM budget_grants WHERE plan_id = ?`, params: [id] },
-      ...userIds.map((uid) => ({ sql: `INSERT INTO budget_grants (plan_id, kind, value, added_by, added_at) VALUES (?, 'user', ?, ?, ?)`, params: [id, uid, user.id, now] })),
-      ...departments.map((dep) => ({ sql: `INSERT INTO budget_grants (plan_id, kind, value, added_by, added_at) VALUES (?, 'department', ?, ?, ?)`, params: [id, dep, user.id, now] })),
+      ...(g.userIds.length ? [{ sql: `INSERT INTO budget_grants (plan_id, kind, value, added_by, added_at) SELECT ?, 'user', value, ?, ? FROM json_each(?)`, params: [id, user.id, now, JSON.stringify(g.userIds)] }] : []),
+      ...(departments.length ? [{ sql: `INSERT INTO budget_grants (plan_id, kind, value, added_by, added_at) SELECT ?, 'department', value, ?, ? FROM json_each(?)`, params: [id, user.id, now, JSON.stringify(departments)] }] : []),
     ]);
     const after = await budgetGrants(db, id);
-    if (p.org_id) {
-      // Who was added or removed, by name; never any money.
-      const label = (x: BudgetGrants) => [...x.users.map((u) => u.name), ...x.departments.map((dep) => `${dep} department`)];
-      const was = label(before), is = label(after);
-      const added = is.filter((x) => !was.includes(x)), removed = was.filter((x) => !is.includes(x));
-      if (added.length || removed.length) await audit(db, now, p.org_id, { id: user.id, name: user.name }, "budget.access", p.title, { added, removed });
+    if (a.org_id) {
+      // Who was added or removed (people compared by id, then named); never any money.
+      const wasIds = new Set(before.users.map((u) => u.id)), isIds = new Set(after.users.map((u) => u.id));
+      const wasDeps = new Set(before.departments.map(deptKey)), isDeps = new Set(after.departments.map(deptKey));
+      const added = [...after.users.filter((u) => !wasIds.has(u.id)).map((u) => u.name), ...after.departments.filter((x) => !wasDeps.has(deptKey(x))).map((x) => `${x} department`)];
+      const removed = [...before.users.filter((u) => !isIds.has(u.id)).map((u) => u.name), ...before.departments.filter((x) => !isDeps.has(deptKey(x))).map((x) => `${x} department`)];
+      if (added.length || removed.length) await audit(db, now, a.org_id, { id: user.id, name: user.name }, "budget.access", a.title, { added: added.slice(0, 50), removed: removed.slice(0, 50) });
     }
-    return c.json({ canManage: true, grants: after, always: always(p) });
+    return c.json({ canManage: true, grants: after, always: await always(a) });
   });
 }

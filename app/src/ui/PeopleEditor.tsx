@@ -5,13 +5,13 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { FileUp, Trash2 } from "lucide-react";
-import { parsePeople, type ParsedPeople } from "@rakuplan/shared";
+import { parsePeople, ROLE_WORD as SHARED_ROLE_WORD, type ParsedPeople } from "@rakuplan/shared";
 import { api, ApiError, type OrgDetail, type OrgInviteCheck, type OrgInviteRequest, type OrgRole } from "../lib/api";
 import { plural } from "../lib/format";
 import { Button, Notice } from "./kit";
 
-export const ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", finance_admin: "Finance admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
-const GRANTABLE: OrgRole[] = ["member", "admin", "finance_admin", "dept_admin", "helpdesk", "auditor", "guest"];
+export const ROLE_WORD: Record<OrgRole, string> = SHARED_ROLE_WORD;
+const GRANTABLE: OrgRole[] = ["member", "super_admin", "admin", "finance_admin", "security_admin", "pmo", "dept_admin", "helpdesk", "auditor", "guest"];
 const COLUMN_WORD: Record<string, string> = { email: "Email", name: "Name", first: "First name", last: "Last name", department: "Department", role: "Role", workspace: "Workspace" };
 const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal";
 

@@ -10,7 +10,9 @@ import type { Clock, Db, User } from "./ports";
 import { INVITE_DAYS } from "./invites";
 import { endAllSessions, randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
-import { audit, can, mayGrant, ORG_ROLE_WORD, ORG_ROLES, orgOf, orgRole, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
+import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
+import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
+import { assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, reaches, type Perms } from "./permissions";
 
 export const UNDO_HOURS = 24;
 export const INACTIVE_DAYS = 60;
@@ -23,6 +25,11 @@ export interface PersonEntry {
   name: string;
   email: string;
   role: OrgRole;
+  /** A custom role in place of the role's defaults (its name), if any. */
+  customRole: string | null;
+  /** Permissions added to or removed from their defaults. */
+  added: string[];
+  removed: string[];
   status: "active" | "invited" | "expired" | "deactivated";
   department: string | null;
   workspaces: string[];
@@ -33,15 +40,17 @@ export interface PersonEntry {
   seat: boolean;
 }
 
-type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null };
-type InviteRow = { id: string; email: string; name: string | null; role: OrgRole; department: string | null; workspace_id: string | null; created_at: number; expires_at: number; revoked_at: number | null };
+type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; added: string; removed: string; custom_name: string | null; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null };
+type InviteRow = { id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; created_at: number; expires_at: number; revoked_at: number | null };
+
+const list = (json: string | null | undefined): string[] => { try { const v = JSON.parse(json || "[]") as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };
 
 export async function peopleOf(db: Db, orgId: string, now: number): Promise<PersonEntry[]> {
-  const members = await db.all<MemberRow>(`SELECT om.*, u.name, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? ORDER BY lower(u.name)`, [orgId]);
+  const members = await db.all<MemberRow>(`SELECT om.*, u.name, u.email, r.name AS custom_name FROM org_members om JOIN users u ON u.id = om.user_id LEFT JOIN org_roles r ON r.id = om.custom_role WHERE om.org_id = ? ORDER BY lower(u.name)`, [orgId]);
   const joined = new Set(members.filter((m) => m.status === "active").map((m) => m.email.toLowerCase()));
   const invites = await db.all<InviteRow>(`SELECT * FROM org_invites WHERE org_id = ? AND accepted_by IS NULL AND revoked_at IS NULL ORDER BY created_at`, [orgId]);
   const out: PersonEntry[] = members.map((m) => ({
-    id: m.user_id, kind: "person", name: m.name, email: m.email, role: m.role, status: m.status,
+    id: m.user_id, kind: "person", name: m.name, email: m.email, role: m.role, customRole: m.custom_name, added: list(m.added), removed: list(m.removed), status: m.status,
     department: m.department, workspaces: JSON.parse(m.workspaces) as string[], source: m.source,
     joinedAt: Number(m.joined_at), lastActiveAt: m.last_active_at === null ? null : Number(m.last_active_at),
     seat: m.status === "active" && usesSeat(m.role),
@@ -53,7 +62,7 @@ export async function peopleOf(db: Db, orgId: string, now: number): Promise<Pers
     seenInvite.add(email);
     const live = Number(i.expires_at) > now;
     out.push({
-      id: `invite:${i.id}`, kind: "invite", name: i.name ?? i.email, email: i.email, role: i.role, status: live ? "invited" : "expired",
+      id: `invite:${i.id}`, kind: "invite", name: i.name ?? i.email, email: i.email, role: i.role, customRole: null, added: list(i.added), removed: [], status: live ? "invited" : "expired",
       department: i.department, workspaces: i.workspace_id ? [i.workspace_id] : [], source: "invite",
       joinedAt: null, lastActiveAt: null, seat: live && usesSeat(i.role),
     });
@@ -72,21 +81,32 @@ export type BulkAction = (typeof BULK_ACTIONS)[number];
 export interface BulkChange { id: string; name: string; email: string; from: string; to: string }
 export interface BulkSkip { id: string; name: string; email: string; reason: string }
 type Snapshot =
-  | { kind: "person"; userId: string; role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null }
-  | { kind: "invite"; id: string; role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number };
+  | { kind: "person"; userId: string; role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null; added?: string; removed?: string; custom_role?: string | null }
+  | { kind: "invite"; id: string; role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number; added?: string };
 
 export interface BulkDeps { db: Db; clock: Clock; siteOrigin: string; email: (to: string, subject: string, text: string) => Promise<void> }
+
+/** The permission each bulk action needs (checked for the actor, and per person for department limits). */
+export const BULK_NEEDS: Record<BulkAction, { key: PermissionKey; resend?: true }> = {
+  role: { key: "people.edit" }, department: { key: "people.edit" }, workspace: { key: "people.edit" },
+  deactivate: { key: "people.offboard" }, reactivate: { key: "people.offboard" },
+  resend: { key: "people.invite", resend: true }, cancel: { key: "people.invite" },
+};
+/** Whether someone may use a bulk action at all (department limits are checked per person). */
+const mayBulk = (p: Perms, action: BulkAction) => p.set.has(BULK_NEEDS[action].key) && (BULK_NEEDS[action].resend || BULK_NEEDS[action].key !== "people.invite" || !p.resendOnly);
 
 const statusWord = (p: PersonEntry) => ({ active: "Active", invited: "Invited", expired: "Invite expired", deactivated: "Deactivated" })[p.status];
 
 /** Works out what one bulk action would do to each chosen entry; changes nothing. */
-export async function planBulk(db: Db, now: number, orgId: string, actor: User, actorRole: OrgRole, action: BulkAction, ids: string[], value: string | undefined) {
+export async function planBulk(db: Db, now: number, orgId: string, actor: User, actorP: Perms, action: BulkAction, ids: string[], value: string | undefined) {
   const org = (await orgOf(db, orgId))!;
   const people = await peopleOf(db, orgId, now);
   const byId = new Map(people.map((p) => [p.id, p]));
   const wsNames = new Map((await db.all<{ id: string; name: string }>(`SELECT id, name FROM workspaces WHERE org_id = ?`, [orgId])).map((w) => [w.id, w.name]));
-  const mine = actorRole === "dept_admin" ? (people.find((p) => p.id === actor.id)?.workspaces ?? []) : [];
-  const owners = people.filter((p) => p.kind === "person" && p.role === "owner" && p.status === "active").map((p) => p.id);
+  const perms = new Map((await everyonesPermissions(db, orgId, true)).map((m) => [m.userId, m]));
+  const holds = (p: PersonEntry) => perms.get(p.id)?.set ?? effectivePermissions({ role: p.role, added: p.added });
+  const owners = people.filter((p) => p.kind === "person" && p.status === "active" && holds(p).has("own")).map((p) => p.id);
+  const need = BULK_NEEDS[action];
   let seatsLeft = Number(org.seats) - (await seatsTaken(db, orgId, now));
   const changes: BulkChange[] = [];
   const skipped: BulkSkip[] = [];
@@ -100,15 +120,19 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
       if (p.kind !== "invite") { skip("Already joined."); continue; }
     } else if (p.kind === "invite" && (action === "deactivate" || action === "reactivate")) { skip("Hasn't joined yet. Cancel the invite instead."); continue; }
     if (p.id === actor.id && (action === "role" || action === "deactivate")) { skip("That's you. Ask another Owner or Admin."); continue; }
-    if (p.role === "owner" && actorRole !== "owner") { skip("Only an Owner can change an Owner."); continue; }
-    if (actorRole === "dept_admin" && action !== "resend" && ((p.role !== "member" && p.role !== "guest") || !p.workspaces.every((w) => mine.includes(w)))) { skip("Outside your department's workspaces."); continue; }
+    if (holds(p).has("own") && !actorP.set.has("own")) { skip("Only an Owner can change an Owner."); continue; }
+    if (!reaches(actorP, need.key, { workspaces: p.workspaces, set: holds(p) }, need.resend ? { resend: true } : undefined)) { skip("Outside your department's workspaces."); continue; }
     const freesSeat = p.seat;
     switch (action) {
       case "role": {
         const to = value as OrgRole;
         if (p.role === to) { skip(`Already ${ORG_ROLE_WORD[to]}.`); continue; }
-        if (!mayGrant(actorRole, to)) { skip(`You can't make someone ${ORG_ROLE_WORD[to]}.`); continue; }
-        if (p.role === "owner" && owners.length - touched.filter((t) => t.role === "owner").length <= 1) { skip("The company needs at least one Owner."); continue; }
+        const cur = perms.get(p.id);
+        const cant = p.kind === "invite" || !cur
+          ? assignProblem(actorP, to, p.added.filter(isPermissionKey))
+          : await changeProblem(db, orgId, { ...actorP, userId: actor.id }, { userId: p.id, role: p.role, set: cur.set, workspaces: p.workspaces }, { role: to, custom: null, added: cur.added, removed: cur.removed });
+        if (cant) { skip(cant); continue; }
+        if (holds(p).has("own") && owners.length - touched.filter((t) => holds(t).has("own")).length <= 1) { skip("The company needs at least one Owner."); continue; }
         if (!p.seat && usesSeat(to) && p.status !== "deactivated" && p.status !== "expired") {
           if (seatsLeft <= 0) { skip("No seats left. Add seats in Licenses, or free one."); continue; }
           seatsLeft--;
@@ -131,7 +155,7 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
       }
       case "deactivate": {
         if (p.status === "deactivated") { skip("Already deactivated."); continue; }
-        if (p.role === "owner" && owners.length - touched.filter((t) => t.role === "owner").length <= 1) { skip("The company needs at least one Owner."); continue; }
+        if (holds(p).has("own") && owners.length - touched.filter((t) => holds(t).has("own")).length <= 1) { skip("The company needs at least one Owner."); continue; }
         if (freesSeat) seatsLeft++;
         change(statusWord(p), "Deactivated");
         break;
@@ -165,11 +189,11 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
 
 async function snapshot(db: Db, orgId: string, p: PersonEntry): Promise<Snapshot> {
   if (p.kind === "person") {
-    const m = (await db.first<{ role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null }>(`SELECT role, status, department, workspaces, deactivated_at FROM org_members WHERE org_id = ? AND user_id = ?`, [orgId, p.id]))!;
-    return { kind: "person", userId: p.id, role: m.role, status: m.status, department: m.department, workspaces: m.workspaces, deactivated_at: m.deactivated_at === null ? null : Number(m.deactivated_at) };
+    const m = (await db.first<{ role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null; added: string; removed: string; custom_role: string | null }>(`SELECT role, status, department, workspaces, deactivated_at, added, removed, custom_role FROM org_members WHERE org_id = ? AND user_id = ?`, [orgId, p.id]))!;
+    return { kind: "person", userId: p.id, role: m.role, status: m.status, department: m.department, workspaces: m.workspaces, deactivated_at: m.deactivated_at === null ? null : Number(m.deactivated_at), added: m.added, removed: m.removed, custom_role: m.custom_role };
   }
-  const i = (await db.first<{ role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number }>(`SELECT role, department, workspace_id, revoked_at, expires_at FROM org_invites WHERE id = ?`, [p.id.slice(7)]))!;
-  return { kind: "invite", id: p.id.slice(7), role: i.role, department: i.department, workspace_id: i.workspace_id, revoked_at: i.revoked_at === null ? null : Number(i.revoked_at), expires_at: Number(i.expires_at) };
+  const i = (await db.first<{ role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number; added: string }>(`SELECT role, department, workspace_id, revoked_at, expires_at, added FROM org_invites WHERE id = ?`, [p.id.slice(7)]))!;
+  return { kind: "invite", id: p.id.slice(7), role: i.role, department: i.department, workspace_id: i.workspace_id, revoked_at: i.revoked_at === null ? null : Number(i.revoked_at), expires_at: Number(i.expires_at), added: i.added };
 }
 
 // ---------------------------------------------------------------- routes
@@ -178,8 +202,8 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
   const { db, clock } = d;
   const consoleFor = async (orgId: string, user: User) => {
     const org = await orgOf(db, orgId);
-    const role = org ? await orgRole(db, orgId, user.id) : null;
-    return org && role && can.console(role) ? { org, role } : null;
+    const x = await consoleOf(db, orgId, user.id);
+    return x ? { ...x, role: x.p.role } : null;
   };
   const who = (u: User) => ({ id: u.id, name: u.name });
 
@@ -200,13 +224,13 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const b = await c.req.json<{ action?: unknown; ids?: unknown; value?: unknown; dryRun?: unknown }>().catch(() => null);
     const action = (BULK_ACTIONS as readonly unknown[]).includes(b?.action) ? (b!.action as BulkAction) : null;
     if (!action) return c.json({ error: "Choose what to change." }, 400);
-    if (action === "resend" ? !can.supportPeople(x.role) : !can.managePeople(x.role)) return c.json({ error: "Your role can't make this change." }, 403);
+    if (!mayBulk(x.p, action)) return c.json({ error: "Your role can't make this change." }, 403);
     const ids = Array.isArray(b?.ids) ? (b!.ids as unknown[]).filter((i): i is string => typeof i === "string") : [];
     if (!ids.length) return c.json({ error: "Choose at least one person." }, 400);
     const value = typeof b?.value === "string" ? b.value : undefined;
     if (action === "role" && !(ORG_ROLES as readonly string[]).includes(value ?? "")) return c.json({ error: "Choose a role." }, 400);
     const now = clock.now();
-    const p = await planBulk(db, now, x.org.id, user, x.role, action, ids, value);
+    const p = await planBulk(db, now, x.org.id, user, x.p, action, ids, value);
     if (b?.dryRun === true) return c.json({ dryRun: true, changes: p.changes, skipped: p.skipped });
     if (!p.changes.length) return c.json({ changes: [], skipped: p.skipped, undoId: null, links: [] });
 
@@ -222,12 +246,13 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
           const link = `${d.siteOrigin}/join/${token}`;
           links.push({ email: t.email, link });
           await d.email(t.email, `Reminder: ${user.name} invited you to ${x.org.name} on ${BRAND.name}`, `${user.name} invited you to join ${x.org.name} on ${BRAND.name} as ${ORG_ROLE_WORD[t.role]}.\n\nJoin: ${link}\n\nThe link works once, for ${t.email}, for ${INVITE_DAYS} days. Earlier links no longer work.`);
-        } else if (action === "role") await db.run(`UPDATE org_invites SET role = ? WHERE id = ?`, [value ?? null, inviteId]);
+        } else if (action === "role") await db.run(`UPDATE org_invites SET role = ?, added = CASE WHEN ? = 'guest' THEN '[]' ELSE added END WHERE id = ?`, [value ?? null, value ?? null, inviteId]);
         else if (action === "department") await db.run(`UPDATE org_invites SET department = ? WHERE id = ?`, [value?.trim().slice(0, 60) || null, inviteId]);
         else if (action === "workspace") await db.run(`UPDATE org_invites SET workspace_id = ? WHERE id = ?`, [value ?? null, inviteId]);
         continue;
       }
-      if (action === "role") await db.run(`UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?`, [value ?? null, x.org.id, t.id]);
+      // A new role replaces any custom role; Guests hold no company permissions.
+      if (action === "role") await db.run(`UPDATE org_members SET role = ?, custom_role = NULL, added = CASE WHEN ? = 'guest' THEN '[]' ELSE added END, removed = CASE WHEN ? = 'guest' THEN '[]' ELSE removed END WHERE org_id = ? AND user_id = ?`, [value ?? null, value ?? null, value ?? null, x.org.id, t.id]);
       else if (action === "department") await db.run(`UPDATE org_members SET department = ? WHERE org_id = ? AND user_id = ?`, [value?.trim().slice(0, 60) || null, x.org.id, t.id]);
       else if (action === "workspace") await db.run(`UPDATE org_members SET workspaces = ? WHERE org_id = ? AND user_id = ?`, [JSON.stringify([value]), x.org.id, t.id]);
       else if (action === "deactivate") {
@@ -254,10 +279,11 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.managePeople(x.role)) return c.json({ error: "Your role can't undo changes." }, 403);
+    if (!x.p.set.has("people.edit") && !x.p.set.has("people.offboard") && !x.p.set.has("people.invite")) return c.json({ error: "Your role can't undo changes." }, 403);
     const batch = await db.first<{ id: string; action: string; payload: string; created_at: number; undone_at: number | null }>(`SELECT * FROM undo_batches WHERE id = ? AND org_id = ?`, [c.req.param("batch"), x.org.id]);
     const now = clock.now();
     if (!batch) return c.json({ error: "That change can't be found." }, 404);
+    if ((BULK_ACTIONS as readonly string[]).includes(batch.action) && !mayBulk(x.p, batch.action as BulkAction)) return c.json({ error: "Your role can't undo this change." }, 403);
     if (batch.undone_at) return c.json({ error: "That change was already undone." }, 409);
     if (Number(batch.created_at) < now - UNDO_HOURS * 3_600_000) return c.json({ error: `Changes can be undone for ${UNDO_HOURS} hours. This one is older.` }, 409);
     const before = JSON.parse(batch.payload) as Snapshot[];
@@ -277,10 +303,10 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (need > 0 && (await seatsTaken(db, x.org.id, now)) + need > Number(x.org.seats)) return c.json({ error: `Undoing this needs ${need} more ${need === 1 ? "seat" : "seats"}. Add seats in Licenses first.` }, 409);
     for (const s of before) {
       if (s.kind === "person") {
-        await db.run(`UPDATE org_members SET role = ?, status = ?, department = ?, workspaces = ?, deactivated_at = ? WHERE org_id = ? AND user_id = ?`, [s.role, s.status, s.department, s.workspaces, s.deactivated_at, x.org.id, s.userId]);
+        await db.run(`UPDATE org_members SET role = ?, status = ?, department = ?, workspaces = ?, deactivated_at = ?, added = COALESCE(?, added), removed = COALESCE(?, removed), custom_role = CASE WHEN ? THEN ? ELSE custom_role END WHERE org_id = ? AND user_id = ?`, [s.role, s.status, s.department, s.workspaces, s.deactivated_at, s.added ?? null, s.removed ?? null, s.custom_role !== undefined ? 1 : 0, s.custom_role ?? null, x.org.id, s.userId]);
         await syncAccess(db, x.org.id, s.userId);
       } else {
-        await db.run(`UPDATE org_invites SET role = ?, department = ?, workspace_id = ?, revoked_at = ? WHERE id = ? AND accepted_by IS NULL`, [s.role, s.department, s.workspace_id, s.revoked_at, s.id]);
+        await db.run(`UPDATE org_invites SET role = ?, department = ?, workspace_id = ?, revoked_at = ?, added = COALESCE(?, added) WHERE id = ? AND accepted_by IS NULL`, [s.role, s.department, s.workspace_id, s.revoked_at, s.added ?? null, s.id]);
       }
     }
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batch.id]);
@@ -297,7 +323,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (!person) return c.json({ error: "That person isn't in this company." }, 404);
     const plans = await db.all<{ id: string; title: string }>(`SELECT p.id, p.title FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE w.org_id = ? AND p.created_by = ? AND p.state != 'archived' ORDER BY p.updated_at DESC LIMIT 50`, [x.org.id, person.id]);
     const sessions = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?`, [person.id, now]))?.n ?? 0);
-    const activity = can.readAudit(x.role)
+    const activity = hasPermission(x.p, "security.audit")
       ? (await db.all<{ at: number; actor_name: string; action: string; target: string; detail: string }>(`SELECT at, actor_name, action, target, detail FROM audit_log WHERE org_id = ? AND (actor_id = ? OR lower(target) = ? OR lower(detail) LIKE ?) ORDER BY seq DESC LIMIT 20`, [x.org.id, person.id, person.email.toLowerCase(), `%${person.email.toLowerCase()}%`]))
         .map((r) => ({ at: Number(r.at), actor: r.actor_name, action: r.action, target: r.target }))
       : [];
@@ -309,10 +335,10 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.supportPeople(x.role)) return c.json({ error: "Your role can't sign people out." }, 403);
+    if (!hasPermission(x.p, "security.sessions")) return c.json({ error: "Your role can't sign people out." }, 403);
     const target = await db.first<{ role: OrgRole; email: string }>(`SELECT om.role, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.user_id = ?`, [x.org.id, c.req.param("userId")]);
     if (!target) return c.json({ error: "That person isn't in this company." }, 404);
-    if (target.role === "owner" && x.role !== "owner") return c.json({ error: "Only an Owner can sign out an Owner." }, 403);
+    if (target.role === "owner" && !x.p.set.has("own")) return c.json({ error: "Only an Owner can sign out an Owner." }, 403);
     const ended = await endAllSessions(db, c.req.param("userId"));
     await audit(db, clock.now(), x.org.id, who(user), "person.signed_out", target.email, { sessions: ended });
     return c.json({ ended });
@@ -323,7 +349,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can add workspaces." }, 403);
+    if (!hasPermission(x.p, "workspaces.manage")) return c.json({ error: "Your role can't add workspaces." }, 403);
     const b = await c.req.json<{ name?: unknown }>().catch(() => null);
     const name = typeof b?.name === "string" ? b.name.trim().slice(0, 80) : "";
     if (!name) return c.json({ error: "Name the workspace." }, 400);
@@ -332,7 +358,8 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const id = crypto.randomUUID();
     const now = clock.now();
     await db.run(`INSERT INTO workspaces (id, name, work_week, created_at, org_id) VALUES (?, ?, ?, ?, ?)`, [id, name, work, now, x.org.id]);
-    for (const m of await db.all<{ user_id: string }>(`SELECT user_id FROM org_members WHERE org_id = ? AND role IN ('owner', 'admin', 'finance_admin') AND status = 'active'`, [x.org.id])) await syncAccess(db, x.org.id, m.user_id);
+    // Everyone who reaches every workspace (managers of all, `plans.seeAll`) reaches the new one too.
+    for (const m of await everyonesPermissions(db, x.org.id)) if (ROLE_WORKSPACES[m.role] === "manageAll" || hasPermission(m, "plans.manageAll") || hasPermission(m, "plans.seeAll")) await syncAccess(db, x.org.id, m.userId);
     await audit(db, now, x.org.id, who(user), "workspace.added", name);
     return c.json({ id, name }, 201);
   });

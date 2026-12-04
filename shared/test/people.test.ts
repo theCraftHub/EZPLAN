@@ -40,6 +40,13 @@ describe("parsePeople", () => {
     expect(roleFromText(" Department  Admin ")).toBe("dept_admin");
     expect(roleFromText("Editor")).toBe("member");
     for (const w of ["Finance admin", "finance", " PAYROLL "]) expect(roleFromText(w)).toBe("finance_admin");
+    expect(roleFromText("Super  Admin")).toBe("super_admin");
+    expect(roleFromText("Security admin")).toBe("security_admin");
+    expect(roleFromText("PMO")).toBe("pmo");
+    expect(parsePeople("Email,Role\nfay@northfield.com,Payroll\nsam@northfield.com,PMO").rows).toEqual([
+      { line: 2, email: "fay@northfield.com", role: "finance_admin" },
+      { line: 3, email: "sam@northfield.com", role: "pmo" },
+    ]);
     expect(roleFromText("contractor")).toBe("guest");
     expect(roleFromText("boss")).toBeNull();
   });

@@ -35,6 +35,7 @@ import { calendarsContract } from "../../server/test/calendars.contract";
 import { timeContract } from "../../server/test/time.contract";
 import { baselinesContract } from "../../server/test/baselines.contract";
 import { budgetAccessContract } from "../../server/test/budgetAccess.contract";
+import { permissionsContract } from "../../server/test/permissions.contract";
 import { signInContract } from "../../server/test/signin.contract";
 
 let bundled: Promise<string> | null = null;
@@ -137,3 +138,4 @@ calendarsContract("cloud (Workers + D1 + Durable Objects)", factory);
 timeContract("cloud (Workers + D1 + Durable Objects)", factory);
 baselinesContract("cloud (Workers + D1 + Durable Objects)", factory);
 budgetAccessContract("cloud (Workers + D1 + Durable Objects)", factory);
+permissionsContract("cloud (Workers + D1 + Durable Objects)", factory);

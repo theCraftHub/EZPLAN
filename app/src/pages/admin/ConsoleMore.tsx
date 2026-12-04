@@ -226,7 +226,7 @@ export function Domains({ org, reload }: { org: OrgDetail; reload: () => Promise
 const ACTION_WORD: Record<string, string> = {
   "org.created": "Company created", "org.live": "Went live", "people.invited": "Invited people", "person.joined": "Joined", "seats.changed": "Seats changed",
   "domain.added": "Domain added", "domain.verified": "Domain verified", "rules.changed": "Rules changed", "plan.exported": "Plan downloaded",
-  "people.role": "Role changed", "people.department": "Department set", "people.workspace": "Moved workspace", "people.deactivate": "Deactivated",
+  "people.role": "Role changed", "permissions.changed": "Permissions changed", "role.created": "Custom role created", "role.changed": "Custom role changed", "role.deleted": "Custom role removed", "budget.access": "Budget access changed", "people.department": "Department set", "people.workspace": "Moved workspace", "people.deactivate": "Deactivated",
   "people.reactivate": "Reactivated", "people.resend": "Invite resent", "people.cancel": "Invite cancelled", "people.undo": "Change undone",
   "person.signed_out": "Signed out everywhere", "person.offboarded": "Offboarded", "workspace.added": "Workspace added", "plan.owner_changed": "Plan owner changed",
 };

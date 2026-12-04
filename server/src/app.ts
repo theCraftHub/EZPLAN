@@ -47,7 +47,8 @@ import { registerStatusUpdateRoutes, updateState } from "./statusUpdates";
 import { registerPrefRoutes } from "./prefs";
 import { raidOpen, registerRaidRoutes } from "./raid";
 import { masterContext, registerMasterRoutes, scheduleOf } from "./masters";
-import { audit, can, companyOf, isInsider, orgRole, registerOrgRoutes, type OrgRole } from "./orgs";
+import { audit, companyOf, isInsider, registerOrgRoutes } from "./orgs";
+import { hasPermission, opensConsoleFor, permissionsOf, registerPermissionRoutes } from "./permissions";
 import { registerOrgPeopleRoutes } from "./orgPeople";
 import { registerOffboardRoutes } from "./orgOffboard";
 import { countEvent, recordError, registerOpsRoutes } from "./opsPage";
@@ -233,8 +234,8 @@ export function createApp(ports: Ports) {
    * and editors share the plan with others (people invited to one plan can't invite more).
    */
   async function access(planId: string, userId: string) {
-    const row = await db.first<{ workspace_id: string; ws_role: Role | null; plan_role: PlanRole | null; work_week: string; title: string; version: number; state: string; created_by: string }>(
-      `SELECT p.workspace_id, m.role AS ws_role, pm.role AS plan_role, w.work_week, p.title, p.version, p.state, p.created_by FROM plans p
+    const row = await db.first<{ workspace_id: string; org_id: string | null; ws_role: Role | null; plan_role: PlanRole | null; work_week: string; title: string; version: number; state: string; created_by: string }>(
+      `SELECT p.workspace_id, w.org_id, m.role AS ws_role, pm.role AS plan_role, w.work_week, p.title, p.version, p.state, p.created_by FROM plans p
        JOIN workspaces w ON w.id = p.workspace_id
        LEFT JOIN members m ON m.workspace_id = p.workspace_id AND m.user_id = ?
        LEFT JOIN plan_members pm ON pm.plan_id = p.id AND pm.user_id = ? AND (pm.expires_at IS NULL OR pm.expires_at > ?)
@@ -245,9 +246,7 @@ export function createApp(ports: Ports) {
     const ownRole = strongest<Role>(row.ws_role, row.plan_role)!;
     // An archived plan is read-only for everyone until it's restored.
     const archived = row.state === "archived";
-    // Whether they see the plan's money (costs, totals, rates); see budgetAccess.ts.
-    const budget = await canSeeBudget(db, planId, userId);
-    return { ...row, role: archived ? ("viewer" as Role) : ownRole, ownRole, archived, budget, canShare: !archived && (row.ws_role === "manager" || row.ws_role === "editor") };
+    return { ...row, role: archived ? ("viewer" as Role) : ownRole, ownRole, archived, canShare: !archived && (row.ws_role === "manager" || row.ws_role === "editor") };
   }
   // Someone else's plan answers exactly like a missing one, so IDs can't be probed.
   const notFound = { error: "This plan doesn't exist or you don't have access to it." };
@@ -290,6 +289,7 @@ export function createApp(ports: Ports) {
   registerCalendarRoutes(app, calendarDeps);
   registerTimeRoutes(app, { db, clock, notFound, access });
   registerBudgetAccessRoutes(app, { db, clock, notFound, access });
+  registerPermissionRoutes(app, { db, clock, notFound });
   const runScheduled = async (at?: number, only?: JobFilter) => { await ensureReady(); return runJobs(jobDeps, at ?? clock.now(), only); };
   // Tests only: run the jobs now, as if at a given time.
   if (ports.testAuth) app.post("/api/test/run-jobs", async (c) => { const b = await c.req.json<{ at?: number }>().catch(() => ({}) as { at?: number }); return c.json(await runScheduled(typeof b.at === "number" ? b.at : undefined)); });
@@ -331,7 +331,11 @@ export function createApp(ports: Ports) {
     // "Last active" for company admins (Licenses reclaims seats unused for 60 days); at most hourly.
     const now = clock.now();
     await db.run(`UPDATE org_members SET last_active_at = ? WHERE user_id = ? AND status = 'active' AND (last_active_at IS NULL OR last_active_at < ?)`, [now, user.id, now - 3_600_000]);
-    const orgs = (await db.all<{ id: string; name: string; role: OrgRole }>(`SELECT o.id, o.name, m.role FROM organizations o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name`, [user.id])).map((o) => ({ ...o, console: can.console(o.role) }));
+    const orgs = [];
+    for (const o of await db.all<{ id: string; name: string }>(`SELECT o.id, o.name FROM organizations o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name`, [user.id])) {
+      const p = await permissionsOf(db, o.id, user.id);
+      if (p) orgs.push({ ...o, role: p.role, console: opensConsoleFor(p) });
+    }
     const safetyOpen = platformAdmin ? Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM safety_holds WHERE status = 'held'`))?.n ?? 0) : 0;
     return c.json({ user, platformAdmin, safetyOpen, supportOpen: platformAdmin ? await supportOpen(db) : 0, unread: await unreadCount(db, user.id), orgs, workspaces: workspaces.map((w) => ({ ...w, work_week: JSON.parse(String(w.work_week)) })) });
   });
@@ -639,7 +643,8 @@ export function createApp(ports: Ports) {
       role: a.role,
       state: a.state,
       canArchive: a.ws_role === "manager" || a.created_by === user.id,
-      canSeeBudget: a.budget,
+      // Whether they see the plan's money (costs, totals, rates); see budgetAccess.ts.
+      canSeeBudget: await canSeeBudget(db, id, user.id, a),
       plan: room.plan,
       people,
       workWeek,
@@ -883,9 +888,11 @@ export function createApp(ports: Ports) {
     // A company plan follows the company's rules for inviting people from outside it.
     const company = await companyOf(db, a.workspace_id);
     if (company && !(await isInsider(db, company.orgId, email))) {
-      const mine = await orgRole(db, company.orgId, user.id);
-      if (company.rules.outsideInvites === "admins" && mine !== "owner" && mine !== "admin") return c.json({ error: `${company.name} only lets Owners and Admins invite people from outside the company.` }, 403);
-      if (company.rules.outsideInvites === "managers" && a.ws_role !== "manager" && mine !== "owner" && mine !== "admin") return c.json({ error: `${company.name} only lets managers invite people from outside the company.` }, 403);
+      const mine = await permissionsOf(db, company.orgId, user.id);
+      const wide = hasPermission(mine, "plans.manageAll");
+      if (mine && !hasPermission(mine, "share.outside")) return c.json({ error: "Your role can't invite people from outside the company." }, 403);
+      if (company.rules.outsideInvites === "admins" && !wide) return c.json({ error: `${company.name} only lets Owners and Admins invite people from outside the company.` }, 403);
+      if (company.rules.outsideInvites === "managers" && a.ws_role !== "manager" && !wide) return c.json({ error: `${company.name} only lets managers invite people from outside the company.` }, 403);
     }
     const token = randomToken();
     const inviteId = crypto.randomUUID();
@@ -1016,8 +1023,9 @@ export function createApp(ports: Ports) {
     // Company plans: Strict rules keep downloads to Owners and Admins; every download is logged.
     const company = await companyOf(db, a.workspace_id);
     if (company) {
-      const mine = await orgRole(db, company.orgId, user.id);
-      if (company.rules.exports === "admins" && mine !== "owner" && mine !== "admin") return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
+      const mine = await permissionsOf(db, company.orgId, user.id);
+      if (mine && !hasPermission(mine, "share.download")) return c.json({ error: "Your role can't download plan files." }, 403);
+      if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll")) return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
       await audit(db, clock.now(), company.orgId, { id: user.id, name: user.name }, "plan.exported", room.plan.title, { planId: id });
     }
     const text = exportPlan(room.plan, { hoursPerDay: hoursPerDay(parseWorkWeek(a.work_week)) });

@@ -6,24 +6,30 @@
  * shows who it affects first.
  */
 import type { Hono } from "hono";
-import { allTasks } from "@rakuplan/shared";
+import { allTasks, ROLE_WORKSPACES } from "@rakuplan/shared";
 import type { Clock, Db, RoomHost, User } from "./ports";
 import { endAllSessions } from "./sessions";
 import { notify } from "./notify";
 import { loadRoom } from "./room";
-import { audit, can, orgOf, orgRole, RULE_PRESETS, rulesOf, syncAccess, type OrgRole, type RulePreset } from "./orgs";
+import { audit, RULE_PRESETS, rulesOf, syncAccess, type RulePreset } from "./orgs";
+import { consoleOf, everyonesPermissions, hasPermission, type Perms } from "./permissions";
 import { planBulk } from "./orgPeople";
 
 export interface OffboardDeps { db: Db; clock: Clock; rooms: RoomHost; notFound: { error: string } }
 
 type PlanRow = { id: string; title: string; workspace_id: string; created_by: string };
 
+/** Whether someone works in workspaces (manages or edits plans there), so can take plans over. */
+const worksInWorkspaces = (p: Perms) => ROLE_WORKSPACES[p.role] !== "none" || hasPermission(p, "plans.manageAll");
+
 /** Who can take work over: active people in the company who work in workspaces (not Guests, Helpdesk or Auditors). */
 async function recipients(db: Db, orgId: string, except: string) {
-  return db.all<{ id: string; name: string; email: string; role: OrgRole }>(
-    `SELECT u.id, u.name, u.email, om.role FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.status = 'active' AND om.role IN ('owner', 'admin', 'dept_admin', 'member') AND om.user_id != ? ORDER BY lower(u.name)`,
+  const ok = new Set((await everyonesPermissions(db, orgId)).filter(worksInWorkspaces).map((p) => p.userId));
+  const rows = await db.all<{ id: string; name: string; email: string }>(
+    `SELECT u.id, u.name, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.status = 'active' AND om.user_id != ? ORDER BY lower(u.name)`,
     [orgId, except],
   );
+  return rows.filter((r) => ok.has(r.id));
 }
 
 const orgPlans = (db: Db, orgId: string) =>
@@ -73,9 +79,7 @@ async function ensureAccess(db: Db, plan: PlanRow, userId: string, by: string, n
 export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>, d: OffboardDeps) {
   const { db, clock, rooms } = d;
   const consoleFor = async (orgId: string, user: User) => {
-    const org = await orgOf(db, orgId);
-    const role = org ? await orgRole(db, orgId, user.id) : null;
-    return org && role && can.console(role) ? { org, role } : null;
+    return consoleOf(db, orgId, user.id);
   };
 
   // Offboard one person: { dryRun } previews; { transferTo, planOwners? } does it.
@@ -83,14 +87,14 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.managePeople(x.role)) return c.json({ error: "Your role can't offboard people." }, 403);
+    if (!x.p.set.has("people.offboard")) return c.json({ error: "Your role can't offboard people." }, 403);
     const targetId = c.req.param("userId");
     const target = await db.first<{ name: string; email: string; status: string }>(`SELECT u.name, u.email, om.status FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.user_id = ?`, [x.org.id, targetId]);
     if (!target) return c.json({ error: "That person isn't in this company." }, 404);
     const now = clock.now();
     // The same limits as a bulk deactivate (not yourself, Owners only by Owners, last Owner, department).
     if (target.status === "active") {
-      const check = await planBulk(db, now, x.org.id, user, x.role, "deactivate", [targetId], undefined);
+      const check = await planBulk(db, now, x.org.id, user, x.p, "deactivate", [targetId], undefined);
       if (check.skipped.length) return c.json({ error: check.skipped[0]!.reason }, 403);
     }
     const plans = await orgPlans(db, x.org.id);
@@ -170,7 +174,7 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.managePeople(x.role)) return c.json({ error: "Your role can't change plan owners." }, 403);
+    if (!hasPermission(x.p, "plans.manageAll")) return c.json({ error: "Your role can't change plan owners." }, 403);
     const plan = (await orgPlans(db, x.org.id)).find((p) => p.id === c.req.param("planId"));
     if (!plan) return c.json({ error: "That plan isn't in this company." }, 404);
     const b = await c.req.json<{ userId?: unknown }>().catch(() => null);
@@ -191,10 +195,12 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     if (!x) return c.json(d.notFound, 404);
     const preset = c.req.query("preset") ?? "";
     if (!(preset in RULE_PRESETS)) return c.json({ error: "Choose Standard, Strict or Open." }, 400);
-    const roles = (await db.all<{ role: OrgRole }>(`SELECT role FROM org_members WHERE org_id = ? AND status = 'active'`, [x.org.id])).map((r) => r.role);
-    const count = (ok: (r: OrgRole) => boolean) => roles.filter(ok).length;
-    const inviters = (rule: string) => count((r) => (rule === "admins" ? r === "owner" || r === "admin" : rule === "managers" ? r === "owner" || r === "admin" || r === "dept_admin" : r === "owner" || r === "admin" || r === "dept_admin" || r === "member"));
-    const exporters = (rule: string) => count((r) => (rule === "admins" ? r === "owner" || r === "admin" : r !== "helpdesk" && r !== "auditor"));
+    const everyone = await everyonesPermissions(db, x.org.id);
+    const count = (ok: (p: Perms) => boolean) => everyone.filter(ok).length;
+    const companyWide = (p: Perms) => hasPermission(p, "plans.manageAll");
+    const manager = (p: Perms) => companyWide(p) || ROLE_WORKSPACES[p.role] === "manageAll" || ROLE_WORKSPACES[p.role] === "manageOwn";
+    const inviters = (rule: string) => count((p) => hasPermission(p, "share.outside") && (rule === "admins" ? companyWide(p) : rule === "managers" ? manager(p) : worksInWorkspaces(p)));
+    const exporters = (rule: string) => count((p) => hasPermission(p, "share.download") && (rule === "admins" ? companyWide(p) : true));
     const now = clock.now();
     const guests = Number((await db.first<{ n: number }>(
       `SELECT COUNT(DISTINCT pm.user_id) AS n FROM plan_members pm JOIN plans p ON p.id = pm.plan_id JOIN workspaces w ON w.id = p.workspace_id

@@ -1,40 +1,32 @@
 /**
  * Organizations (step L1, plan sections 5b and 5c): a company account above workspaces. People
- * join by email-bound invite links; org roles decide what they can do in the admin console, and
+ * join by email-bound invite links; their permissions (permissions.ts) decide what they can do, and
  * plan access keeps flowing through ordinary workspace membership (kept in sync here). Every admin
  * action is written to an append-only, hash-chained audit log.
  */
 import type { Hono } from "hono";
-import { BRAND } from "@rakuplan/shared";
+import { BRAND, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
 import type { Clock, Db, HttpFetch, User } from "./ports";
 import { EMAIL_RE, INVITE_DAYS, maskEmail } from "./invites";
 import { randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
 import { hmacHex, serverKey } from "./security";
 import { peopleOf, reclaimable } from "./orgPeople";
+import { assignProblem, consoleCan, consoleOf, everyonesPermissions, hasPermission, opensConsoleFor, permissionsOf, type Perms } from "./permissions";
 
-export const ORG_ROLES = ["owner", "admin", "finance_admin", "dept_admin", "helpdesk", "auditor", "member", "guest"] as const;
-export type OrgRole = (typeof ORG_ROLES)[number];
-export const ORG_ROLE_WORD: Record<OrgRole, string> = { owner: "Owner", admin: "Admin", finance_admin: "Finance admin", dept_admin: "Department admin", helpdesk: "Helpdesk", auditor: "Auditor", member: "Member", guest: "Guest" };
+export const ORG_ROLES = ROLE_KEYS;
+export type OrgRole = RoleKey;
+export const ORG_ROLE_WORD = ROLE_WORD;
 
-/** What each role may do in the console. */
-export const can = {
-  manageSettings: (r: OrgRole | null) => r === "owner" || r === "admin",
-  manageSeats: (r: OrgRole | null) => r === "owner",
-  managePeople: (r: OrgRole | null) => r === "owner" || r === "admin" || r === "dept_admin",
-  /** Helpdesk: see people, resend invites, sign people out. */
-  supportPeople: (r: OrgRole | null) => r === "owner" || r === "admin" || r === "dept_admin" || r === "helpdesk",
-  readAudit: (r: OrgRole | null) => r === "owner" || r === "admin" || r === "auditor",
-  /** Individual wages and department rates: Finance Admins only (an Owner can make anyone one). */
-  manageWages: (r: OrgRole | null) => r === "finance_admin",
-  /** Always see every company plan's budget (Admins don't, unless added to a plan). */
-  seeAllBudgets: (r: OrgRole | null) => r === "owner" || r === "finance_admin",
-  /** Anyone who may open the console at all. */
-  console: (r: OrgRole | null) => !!r && r !== "member" && r !== "guest",
+/** An invite's extra permissions, as stored on the member (only what the role doesn't already give). */
+const extraOf = (role: OrgRole, json: string | null | undefined): PermissionKey[] => {
+  let v: unknown = [];
+  try { v = JSON.parse(json || "[]"); } catch { /* none */ }
+  const base = new Set<string>(ROLE_DEFAULTS[role] ?? []);
+  return Array.isArray(v) ? [...new Set(v.filter(isPermissionKey))].filter((k) => k !== "own" && !base.has(k)) : [];
 };
-/** Roles a person may give: never above their own; only Owners make Owners. */
-export const mayGrant = (mine: OrgRole, target: OrgRole) => (mine === "owner" ? true : mine === "admin" ? target !== "owner" : mine === "dept_admin" ? target === "member" || target === "guest" : false);
-/** Guests don't take a seat. */
+
+/** Guests don't take a seat (a kind of membership, not a permission). */
 export const usesSeat = (r: OrgRole) => r !== "guest";
 
 // ---------------------------------------------------------------- company rules (step L2)
@@ -79,10 +71,6 @@ export interface OrgDeps { db: Db; clock: Clock; http: HttpFetch; siteOrigin: st
 
 type OrgRow = { id: string; name: string; industry: string | null; seats: number; settings: string; onboarding: string; created_at: number };
 export const orgOf = (db: Db, id: string) => db.first<OrgRow>(`SELECT * FROM organizations WHERE id = ?`, [id]);
-export async function orgRole(db: Db, orgId: string, userId: string): Promise<OrgRole | null> {
-  const r = await db.first<{ role: OrgRole; status: string }>(`SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?`, [orgId, userId]);
-  return r && r.status === "active" ? r.role : null;
-}
 
 /** Seats taken: active people who use one, plus open invites that would. */
 export async function seatsTaken(db: Db, orgId: string, now: number): Promise<number> {
@@ -116,42 +104,44 @@ export async function auditBreak(db: Db, orgId: string): Promise<number | null> 
   return null;
 }
 
-// ---------------------------------------------------------------- workspace access follows the org role
+// ---------------------------------------------------------------- workspace access follows permissions
 
 /**
- * Keeps someone's workspace membership in line with their org role: Owners and Admins manage every
- * workspace of the org; Finance Admins read every one; Department admins manage theirs; Members
- * edit theirs; Helpdesk, Auditors and Guests get no workspace (Guests only reach the plans they're
- * invited to). Deactivated people lose all of it, and any plan-only access inside the org.
+ * Keeps someone's workspace membership in line with what they hold: Owners, Super Admins and Admins
+ * (and anyone with company-wide `plans.manageAll`) manage every workspace of the org; Department
+ * admins manage theirs; Members edit theirs; `plans.seeAll` adds viewer on every other company
+ * workspace (never lowering a stronger role). Guests only reach the plans they're invited to.
+ * Deactivated people lose all of it, and any plan-only access inside the org.
  */
 export async function syncAccess(db: Db, orgId: string, userId: string): Promise<void> {
-  const m = await db.first<{ role: OrgRole; status: string; workspaces: string }>(`SELECT role, status, workspaces FROM org_members WHERE org_id = ? AND user_id = ?`, [orgId, userId]);
+  const p = await permissionsOf(db, orgId, userId);
   const all = (await db.all<{ id: string }>(`SELECT id FROM workspaces WHERE org_id = ?`, [orgId])).map((r) => r.id);
-  const mine = m ? (JSON.parse(m.workspaces) as string[]).filter((w) => all.includes(w)) : [];
+  const mine = p ? p.workspaces.filter((w) => all.includes(w)) : [];
   const want = new Map<string, "manager" | "editor" | "viewer">();
-  if (m && m.status === "active") {
-    if (m.role === "owner" || m.role === "admin") for (const w of all) want.set(w, "manager");
-    else if (m.role === "finance_admin") for (const w of all) want.set(w, "viewer");
-    else if (m.role === "dept_admin") for (const w of mine) want.set(w, "manager");
-    else if (m.role === "member") for (const w of mine) want.set(w, "editor");
+  if (p) {
+    const level = ROLE_WORKSPACES[p.role];
+    if (level === "manageAll" || hasPermission(p, "plans.manageAll")) for (const w of all) want.set(w, "manager");
+    else if (level === "manageOwn") for (const w of mine) want.set(w, "manager");
+    else if (level === "editOwn") for (const w of mine) want.set(w, "editor");
+    if (hasPermission(p, "plans.seeAll")) for (const w of all) if (!want.has(w)) want.set(w, "viewer");
   }
   for (const w of all) {
     const role = want.get(w);
     if (role) await db.run(`INSERT INTO members (workspace_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role`, [w, userId, role]);
     else await db.run(`DELETE FROM members WHERE workspace_id = ? AND user_id = ?`, [w, userId]);
   }
-  if (!m || m.status !== "active") {
+  if (!p) {
     if (all.length) await db.run(`DELETE FROM plan_members WHERE user_id = ? AND plan_id IN (SELECT id FROM plans WHERE workspace_id IN (${all.map(() => "?").join(",")}))`, [userId, ...all]);
   }
 }
 
 // ---------------------------------------------------------------- invites
 
-export interface InviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string }
-export interface InviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; ok: boolean; problem?: string }
+export interface InviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[] }
+export interface InviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added: PermissionKey[]; ok: boolean; problem?: string }
 
 /** Checks a batch of invites without changing anything (the dry run), row by row. */
-export async function checkInvites(db: Db, now: number, orgId: string, byRole: OrgRole, rows: InviteRequest[]): Promise<{ rows: InviteCheck[]; seatsLeft: number }> {
+export async function checkInvites(db: Db, now: number, orgId: string, by: Perms, rows: InviteRequest[]): Promise<{ rows: InviteCheck[]; seatsLeft: number }> {
   const org = (await orgOf(db, orgId))!;
   const workspaces = new Set((await db.all<{ id: string }>(`SELECT id FROM workspaces WHERE org_id = ?`, [orgId])).map((r) => r.id));
   const verified = (await db.all<{ domain: string }>(`SELECT domain FROM org_domains WHERE org_id = ? AND verified_at IS NOT NULL`, [orgId])).map((r) => r.domain);
@@ -161,12 +151,15 @@ export async function checkInvites(db: Db, now: number, orgId: string, byRole: O
   for (const r of rows.slice(0, 1000)) {
     const email = String(r.email ?? "").trim().toLowerCase();
     const role = (ORG_ROLES as readonly string[]).includes(r.role ?? "") ? (r.role as OrgRole) : "member";
-    const row: InviteCheck = { email, name: (r.name ?? "").trim().slice(0, 80) || null, role, department: (r.department ?? "").trim().slice(0, 60) || null, workspaceId: r.workspaceId && workspaces.has(r.workspaceId) ? r.workspaceId : ([...workspaces][0] ?? null), ok: false };
+    const row: InviteCheck = { email, name: (r.name ?? "").trim().slice(0, 80) || null, role, department: (r.department ?? "").trim().slice(0, 60) || null, workspaceId: r.workspaceId && workspaces.has(r.workspaceId) ? r.workspaceId : ([...workspaces][0] ?? null), added: Array.isArray(r.added) ? [...new Set(r.added.filter(isPermissionKey))] : [], ok: false };
     const fail = (problem: string) => out.push({ ...row, problem });
     if (!EMAIL_RE.test(email) || email.length > 254) { fail("Not an email address."); continue; }
     if (seen.has(email)) { fail("Listed twice; kept the first."); continue; }
     seen.add(email);
-    if (!mayGrant(byRole, role)) { fail(`You can't make someone ${ORG_ROLE_WORD[role]}.`); continue; }
+    const cant = assignProblem(by, role, row.added);
+    if (cant) { fail(cant); continue; }
+    if (row.added.length && role === "guest") { fail("Guests have no company permissions."); continue; }
+    if (!hasPermission(by, "people.invite", { workspaces: row.workspaceId ? [row.workspaceId] : [] })) { fail("Outside your department's workspaces."); continue; }
     if (role === "guest" && verified.includes(email.split("@")[1]!)) { fail(`People on ${email.split("@")[1]} work here: add them as members, not guests.`); continue; }
     const user = await db.first<{ id: string }>(`SELECT id FROM users WHERE lower(email) = ?`, [email]);
     if (user && (await db.first(`SELECT 1 AS x FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active'`, [orgId, user.id]))) { fail("Already in the company."); continue; }
@@ -184,8 +177,8 @@ async function createInvite(db: Db, d: OrgDeps, org: OrgRow, by: User, r: Invite
   const token = randomToken();
   const now = d.clock.now();
   await db.run(
-    `INSERT INTO org_invites (id, org_id, token_hash, email, name, role, department, workspace_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [crypto.randomUUID(), org.id, await sha256(token), r.email, r.name, r.role, r.department, r.workspaceId, by.id, now, now + INVITE_DAYS * 86_400_000],
+    `INSERT INTO org_invites (id, org_id, token_hash, email, name, role, department, workspace_id, created_by, created_at, expires_at, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [crypto.randomUUID(), org.id, await sha256(token), r.email, r.name, r.role, r.department, r.workspaceId, by.id, now, now + INVITE_DAYS * 86_400_000, JSON.stringify(r.added)],
   );
   const link = `${d.siteOrigin}/join/${token}`;
   await sendEmail(r.email, `${by.name} invited you to ${org.name} on ${BRAND.name}`, `${by.name} invited you to join ${org.name} on ${BRAND.name} as ${ORG_ROLE_WORD[r.role]}.\n\nJoin: ${link}\n\nThe link works once, for ${r.email}, for ${INVITE_DAYS} days.`);
@@ -223,6 +216,7 @@ function cleanPeople(v: unknown): InviteRequest[] | null {
     if (department) row.department = department;
     if (workspaceId) row.workspaceId = workspaceId;
     if (typeof r.role === "string" && (ORG_ROLES as readonly string[]).includes(r.role)) row.role = r.role as OrgRole;
+    if (Array.isArray(r.added) && r.added.every(isPermissionKey) && r.added.length) row.added = [...new Set(r.added as PermissionKey[])];
     out.push(row);
   }
   return out;
@@ -232,6 +226,7 @@ export const onboardingOf = (org: OrgRow): Onboarding => { try { return JSON.par
 /** Numbers for the console's Overview. */
 async function orgStats(db: Db, orgId: string, now: number) {
   const people = await peopleOf(db, orgId, now);
+  const granters = (await everyonesPermissions(db, orgId)).filter((p) => !p.limitedToDepartment && (p.set.has("grant.any") || p.set.has("grant.management"))).length;
   const active = people.filter((p) => p.kind === "person" && p.status === "active");
   const departments = new Map<string, number>();
   for (const p of active) departments.set(p.department ?? "", (departments.get(p.department ?? "") ?? 0) + 1);
@@ -241,7 +236,7 @@ async function orgStats(db: Db, orgId: string, now: number) {
     expired: people.filter((p) => p.status === "expired").length,
     deactivated: people.filter((p) => p.status === "deactivated").length,
     activeThisWeek: active.filter((p) => (p.lastActiveAt ?? 0) >= now - 7 * 86_400_000).length,
-    admins: active.filter((p) => p.role === "owner" || p.role === "admin").length,
+    admins: granters,
     reclaimable: reclaimable(people, now).length,
     departments: [...departments].map(([name, people]) => ({ name: name || null, people })).sort((a, b) => b.people - a.people),
   };
@@ -254,8 +249,8 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
   const actor = (u: User) => ({ id: u.id, name: u.name });
   const consoleFor = async (orgId: string, user: User) => {
     const org = await orgOf(db, orgId);
-    const role = org ? await orgRole(db, orgId, user.id) : null;
-    return org && role && can.console(role) ? { org, role } : null;
+    const x = await consoleOf(db, orgId, user.id);
+    return x ? { ...x, role: x.p.role } : null;
   };
 
   // A company: its first workspace, the person creating it as Owner, seats from the people count.
@@ -282,14 +277,16 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
 
   /** The companies I belong to, with my role. */
   app.get("/api/orgs", async (c) => {
-    const rows = await db.all<{ id: string; name: string; role: OrgRole; onboarding: string }>(`SELECT o.id, o.name, m.role, o.onboarding FROM organizations o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name`, [c.get("user").id]);
-    return c.json({
-      orgs: rows.map((r) => {
-        const ob = onboardingOf(r as unknown as OrgRow);
-        // Owners and Admins are shown "finish setting up" until Go live.
-        return { id: r.id, name: r.name, role: r.role, console: can.console(r.role), setup: can.manageSettings(r.role) && !ob.done ? { step: ob.step ?? "domain" } : null };
-      }),
-    });
+    const rows = await db.all<{ id: string; name: string; onboarding: string }>(`SELECT o.id, o.name, o.onboarding FROM organizations o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name`, [c.get("user").id]);
+    const orgs = [];
+    for (const r of rows) {
+      const p = await permissionsOf(db, r.id, c.get("user").id);
+      if (!p) continue;
+      const ob = onboardingOf(r as unknown as OrgRow);
+      // People who set the company's rules are shown "finish setting up" until Go live.
+      orgs.push({ id: r.id, name: r.name, role: p.role, console: opensConsoleFor(p), setup: hasPermission(p, "security.rules") && !ob.done ? { step: ob.step ?? "domain" } : null });
+    }
+    return c.json({ orgs });
   });
 
   app.get("/api/orgs/:id", async (c) => {
@@ -299,11 +296,11 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const workspaces = await db.all<{ id: string; name: string }>(`SELECT id, name FROM workspaces WHERE org_id = ? ORDER BY created_at`, [x.org.id]);
     const domains = await db.all<{ domain: string; token: string; verified_at: number | null }>(`SELECT domain, token, verified_at FROM org_domains WHERE org_id = ? ORDER BY domain`, [x.org.id]);
     return c.json({
-      id: x.org.id, name: x.org.name, industry: x.org.industry, role: x.role,
+      id: x.org.id, name: x.org.name, industry: x.org.industry, role: x.role, customRole: x.p.customRole,
       seats: { total: Number(x.org.seats), taken: await seatsTaken(db, x.org.id, now) },
       workspaces, rules: rulesOf(x.org.settings), onboarding: onboardingOf(x.org), stats: await orgStats(db, x.org.id, now),
       domains: domains.map((r) => ({ domain: r.domain, record: `${BRAND.name.toLowerCase()}-verify=${r.token}`, verified: !!r.verified_at, verifiedAt: r.verified_at === null ? null : Number(r.verified_at) })),
-      can: { settings: can.manageSettings(x.role), seats: can.manageSeats(x.role), people: can.managePeople(x.role), support: can.supportPeople(x.role), audit: can.readAudit(x.role), wages: can.manageWages(x.role) },
+      can: consoleCan(x.p),
     });
   });
 
@@ -312,7 +309,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSeats(x.role)) return c.json({ error: "Only the Owner can change seats." }, 403);
+    if (!hasPermission(x.p, "own")) return c.json({ error: "Only the Owner can change seats." }, 403);
     const b = await c.req.json<{ seats?: unknown }>().catch(() => null);
     const seats = Number(b?.seats);
     const taken = await seatsTaken(db, x.org.id, clock.now());
@@ -328,20 +325,21 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.managePeople(x.role)) return c.json({ error: "You can't invite people to this company." }, 403);
+    if (!x.p.set.has("people.invite") || x.p.resendOnly) return c.json({ error: "You can't invite people to this company." }, 403);
     const b = await c.req.json<{ people?: unknown; dryRun?: unknown }>().catch(() => null);
     const people = Array.isArray(b?.people) ? (b!.people as InviteRequest[]) : [];
     if (!people.length) return c.json({ error: "Add at least one person." }, 400);
-    const check = await checkInvites(db, clock.now(), x.org.id, x.role, people);
+    const check = await checkInvites(db, clock.now(), x.org.id, x.p, people);
     if (b?.dryRun === true) return c.json({ dryRun: true, ...check, willInvite: check.rows.filter((r) => r.ok).length, skipped: check.rows.filter((r) => !r.ok).length });
     const links = [];
     for (const r of check.rows.filter((r) => r.ok)) links.push({ ...(await createInvite(db, d, x.org, user, r, d.email)), role: r.role });
-    if (links.length) await audit(db, clock.now(), x.org.id, actor(user), "people.invited", `${links.length} ${links.length === 1 ? "person" : "people"}`, { emails: links.map((l) => l.email) });
+    const extra = check.rows.filter((r) => r.ok && r.added.length).map((r) => ({ email: r.email, added: r.added }));
+    if (links.length) await audit(db, clock.now(), x.org.id, actor(user), "people.invited", `${links.length} ${links.length === 1 ? "person" : "people"}`, { emails: links.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}) });
     return c.json({ invited: links, skipped: check.rows.filter((r) => !r.ok) }, 201);
   });
 
   const inviteFor = async (token: string) =>
-    token && token.length <= 100 ? db.first<{ id: string; org_id: string; email: string; name: string | null; role: OrgRole; department: string | null; workspace_id: string | null; expires_at: number; accepted_by: string | null; revoked_at: number | null; org_name: string; inviter: string | null }>(
+    token && token.length <= 100 ? db.first<{ id: string; org_id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; expires_at: number; accepted_by: string | null; revoked_at: number | null; org_name: string; inviter: string | null }>(
       `SELECT i.*, o.name AS org_name, u.name AS inviter FROM org_invites i JOIN organizations o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.created_by WHERE i.token_hash = ?`, [await sha256(token)]) : null;
   const problem = (i: NonNullable<Awaited<ReturnType<typeof inviteFor>>>, user: User) =>
     i.revoked_at ? "This invite was cancelled. Ask for a new one." : i.accepted_by && i.accepted_by !== user.id ? "This invite has already been used. Ask for a new one." : !i.accepted_by && Number(i.expires_at) <= clock.now() ? "This invite has expired. Ask for a new one." : i.email.toLowerCase() !== user.email.toLowerCase() ? `This invite is for ${maskEmail(i.email)}. Sign in with that address to accept it.` : null;
@@ -363,12 +361,14 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     if (!i.accepted_by) {
       const now = clock.now();
       await db.batch([
-        { sql: `INSERT INTO org_members (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at) VALUES (?, ?, ?, 'active', ?, ?, 'invite', ?, ?) ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role, status = 'active', department = excluded.department, workspaces = excluded.workspaces, deactivated_at = NULL`, params: [i.org_id, user.id, i.role, i.department, JSON.stringify(i.workspace_id ? [i.workspace_id] : []), now, now] },
+        { sql: `INSERT INTO org_members (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, added, removed, custom_role) VALUES (?, ?, ?, 'active', ?, ?, 'invite', ?, ?, ?, '[]', NULL) ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role, status = 'active', department = excluded.department, workspaces = excluded.workspaces, added = excluded.added, removed = '[]', custom_role = NULL, deactivated_at = NULL`, params: [i.org_id, user.id, i.role, i.department, JSON.stringify(i.workspace_id ? [i.workspace_id] : []), now, now, JSON.stringify(extraOf(i.role, i.added))] },
         { sql: `UPDATE org_invites SET accepted_by = ?, accepted_at = ? WHERE id = ?`, params: [user.id, now, i.id] },
       ]);
       await syncAccess(db, i.org_id, user.id);
-      await audit(db, now, i.org_id, actor(user), "person.joined", user.email, { role: i.role });
-      const owners = await db.all<{ user_id: string }>(`SELECT user_id FROM org_members WHERE org_id = ? AND role IN ('owner', 'admin') AND status = 'active'`, [i.org_id]);
+      const extra = extraOf(i.role, i.added);
+      await audit(db, now, i.org_id, actor(user), "person.joined", user.email, { role: i.role, ...(extra.length ? { added: extra } : {}) });
+      // People who manage the whole company's people hear about it.
+      const owners = (await everyonesPermissions(db, i.org_id)).filter((p) => p.set.has("people.edit") && !p.limitedToDepartment && p.userId !== user.id).map((p) => ({ user_id: p.userId }));
       for (const o of owners) await notify(db, now, { userId: o.user_id, kind: "invited", text: `${user.name} joined ${i.org_name}`, link: `/admin/org/${i.org_id}/people` }, user.id);
     }
     return c.json({ orgId: i.org_id });
@@ -379,7 +379,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can add domains." }, 403);
+    if (!hasPermission(x.p, "security.domains")) return c.json({ error: "Your role can't add domains." }, 403);
     const b = await c.req.json<{ domain?: unknown }>().catch(() => null);
     const domain = typeof b?.domain === "string" ? b.domain.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^www\./, "") : "";
     if (!/^(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) return c.json({ error: "Enter a domain like northfield.com." }, 400);
@@ -395,7 +395,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can verify domains." }, 403);
+    if (!hasPermission(x.p, "security.domains")) return c.json({ error: "Your role can't verify domains." }, 403);
     const domain = c.req.param("domain").toLowerCase();
     const row = await db.first<{ token: string; verified_at: number | null }>(`SELECT token, verified_at FROM org_domains WHERE org_id = ? AND domain = ?`, [x.org.id, domain]);
     if (!row) return c.json({ error: "Add the domain first." }, 404);
@@ -415,7 +415,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can set up the company." }, 403);
+    if (!hasPermission(x.p, "security.rules")) return c.json({ error: "Your role can't set up the company." }, 403);
     const b = await c.req.json<Record<string, unknown>>().catch(() => null);
     if (!b) return c.json({ error: "Send the progress to save." }, 400);
     const next = onboardingOf(x.org);
@@ -443,7 +443,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can change the company's rules." }, 403);
+    if (!hasPermission(x.p, "security.rules")) return c.json({ error: "Your role can't change the company's rules." }, 403);
     const b = await c.req.json<{ preset?: unknown }>().catch(() => null);
     const preset = typeof b?.preset === "string" && b.preset in RULE_PRESETS ? (b.preset as RulePreset) : null;
     if (!preset) return c.json({ error: "Choose Standard, Strict or Open." }, 400);
@@ -460,11 +460,11 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.manageSettings(x.role)) return c.json({ error: "Only Owners and Admins can set up the company." }, 403);
+    if (!hasPermission(x.p, "security.rules")) return c.json({ error: "Your role can't set up the company." }, 403);
     const b = await c.req.json<{ dryRun?: unknown }>().catch(() => ({}) as { dryRun?: unknown });
     const ob = onboardingOf(x.org);
     const people = ob.people ?? [];
-    const check = people.length ? await checkInvites(db, clock.now(), x.org.id, x.role, people) : { rows: [] as InviteCheck[], seatsLeft: 0 };
+    const check = people.length ? await checkInvites(db, clock.now(), x.org.id, x.p, people) : { rows: [] as InviteCheck[], seatsLeft: 0 };
     const skipped = check.rows.filter((r) => !r.ok);
     if (b?.dryRun === true) return c.json({ dryRun: true, willInvite: check.rows.filter((r) => r.ok), skipped });
     const invited = [];
@@ -481,7 +481,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!can.readAudit(x.role)) return c.json({ error: "Only Owners, Admins and Auditors can read the audit log." }, 403);
+    if (!hasPermission(x.p, "security.audit")) return c.json({ error: "Your role can't read the audit log." }, 403);
     const q = (c.req.query("q") ?? "").toLowerCase();
     const action = c.req.query("action") ?? "";
     const rows = (await db.all<AuditRow>(`SELECT * FROM audit_log WHERE org_id = ? ORDER BY seq DESC LIMIT 5000`, [x.org.id]))
