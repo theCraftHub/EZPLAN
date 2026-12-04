@@ -17,9 +17,18 @@ export interface PersonRow {
   roleText?: string;
   /** A workspace name, matched to the company's workspaces by the caller. */
   workspace?: string;
+  /** Hourly rate from a wage column, or an annual salary converted with the company's standard week. */
+  hourlyRate?: number;
+  /** The wage or salary cell as written, when it isn't an amount from 0 to 100,000 an hour. */
+  wageText?: string;
 }
 
-export type PeopleColumn = "email" | "name" | "first" | "last" | "department" | "role" | "workspace";
+export type PeopleColumn = "email" | "name" | "first" | "last" | "department" | "role" | "workspace" | "wage" | "salary";
+
+/** Hourly rates are 0 to 100,000 (any currency). */
+export const MAX_HOURLY_RATE = 100_000;
+/** The company's standard week when none is given. */
+const STANDARD_HOURS = 40;
 
 export interface ParsedPeople {
   rows: PersonRow[];
@@ -39,6 +48,8 @@ const SYNONYMS: Record<PeopleColumn, string[]> = {
   department: ["department", "dept", "team", "group", "division"],
   role: ["role", "access", "permission", "permissions", "access level"],
   workspace: ["workspace", "space"],
+  wage: ["wage", "hourly rate", "rate", "pay rate", "hourly wage"],
+  salary: ["salary", "annual salary", "yearly salary"],
 };
 
 const ROLE_WORDS: Record<string, string> = {
@@ -102,7 +113,7 @@ function delimiterOf(text: string): string {
 function headerColumns(cells: string[]): Partial<Record<PeopleColumn, number>> | null {
   const found: Partial<Record<PeopleColumn, number>> = {};
   cells.forEach((c, i) => {
-    const k = c.toLowerCase().replace(/[_*]+/g, " ").replace(/\s+/g, " ").trim();
+    const k = c.toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[_*]+/g, " ").replace(/\s+/g, " ").trim();
     for (const [col, words] of Object.entries(SYNONYMS) as [PeopleColumn, string[]][]) {
       if (found[col] === undefined && words.includes(k)) { found[col] = i; break; }
     }
@@ -120,7 +131,38 @@ function withRole(row: PersonRow, text: string | undefined): PersonRow {
   return role ? { ...row, role } : { ...row, roleText: t };
 }
 
-export function parsePeople(text: string): ParsedPeople {
+/**
+ * An amount as people write it in a spreadsheet: currency signs and words around it, thousands
+ * grouped with commas, dots, spaces or apostrophes, a decimal comma. Null when it isn't one.
+ */
+export function readAmount(text: string): number | null {
+  let t = text.replace(/[\s\u00a0']/g, "").replace(/^[^\d.,-]+|[^\d.,]+$/g, "");
+  if (!/^\d[\d.,]*$/.test(t)) return null;
+  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, "");
+  else if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t = t.replace(/\./g, "").replace(",", ".");
+  else if (/^\d+,\d{1,2}$/.test(t)) t = t.replace(",", ".");
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** The hourly rate from a wage cell, else from a salary cell (hours a week x 52); `wageText` when unreadable. */
+function withWage(row: PersonRow, wage: string | undefined, salary: string | undefined, hoursPerWeek: number): PersonRow {
+  const w = tidy(wage), s = tidy(salary);
+  const text = w || s;
+  if (!text) return row;
+  const amount = readAmount(text);
+  const rate = amount === null ? null : w ? Math.round(amount * 100) / 100 : Math.round((amount / (hoursPerWeek * 52)) * 100) / 100;
+  return rate !== null && rate >= 0 && rate <= MAX_HOURLY_RATE ? { ...row, hourlyRate: rate } : { ...row, wageText: text.slice(0, 40) };
+}
+
+export interface PeopleParseOptions {
+  /** The company's standard week, for converting annual salaries (default 40 hours). */
+  hoursPerWeek?: number;
+}
+
+export function parsePeople(text: string, opts: PeopleParseOptions = {}): ParsedPeople {
+  const hoursPerWeek = opts.hoursPerWeek && opts.hoursPerWeek > 0 ? opts.hoursPerWeek : STANDARD_HOURS;
   const src = text.replace(/^﻿/, "");
   const delim = delimiterOf(src);
   const rows = splitRows(src, delim);
@@ -142,6 +184,7 @@ export function parsePeople(text: string): ParsedPeople {
       if (tidy(at("department"))) row.department = tidy(at("department"));
       if (tidy(at("workspace"))) row.workspace = tidy(at("workspace"));
       row = withRole(row, at("role"));
+      row = withWage(row, at("wage"), at("salary"), hoursPerWeek);
       out.push(row);
     }
     return { rows: out, columns, skipped };

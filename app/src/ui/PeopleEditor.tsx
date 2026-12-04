@@ -12,7 +12,7 @@ import { Button, Notice } from "./kit";
 
 export const ROLE_WORD: Record<OrgRole, string> = SHARED_ROLE_WORD;
 const GRANTABLE: OrgRole[] = ["member", "super_admin", "admin", "finance_admin", "security_admin", "pmo", "dept_admin", "helpdesk", "auditor", "guest"];
-const COLUMN_WORD: Record<string, string> = { email: "Email", name: "Name", first: "First name", last: "Last name", department: "Department", role: "Role", workspace: "Workspace" };
+const COLUMN_WORD: Record<string, string> = { email: "Email", name: "Name", first: "First name", last: "Last name", department: "Department", role: "Role", workspace: "Workspace", wage: "Hourly rate", salary: "Annual salary" };
 const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal";
 
 type Row = OrgInviteRequest & { key: number };
@@ -52,7 +52,7 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
   useEffect(() => { if (rows.length) void check(rows); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const read = (source: string) => {
-    const p = parsePeople(source);
+    const p = parsePeople(source, { hoursPerWeek: org.hoursPerWeek });
     setParsed(p);
     const byName = new Map(org.workspaces.map((w) => [w.name.toLowerCase(), w.id]));
     const added: Row[] = p.rows.map((r) => ({
@@ -60,6 +60,8 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
       ...(r.name ? { name: r.name } : {}), ...(r.department ? { department: r.department } : {}),
       ...(r.role && r.role !== "owner" ? { role: r.role as OrgRole } : {}),
       ...(r.workspace && byName.get(r.workspace.toLowerCase()) ? { workspaceId: byName.get(r.workspace.toLowerCase())! } : {}),
+      // Wages travel with the row; the server keeps them only from people with wage access.
+      ...(r.hourlyRate !== undefined ? { hourlyRate: r.hourlyRate } : {}), ...(r.wageText ? { wageText: r.wageText } : {}),
     }));
     const all = [...rows, ...added];
     setRows(all);

@@ -58,6 +58,7 @@ import { masterContext, registerMasterRoutes, scheduleOf } from "./masters";
 import { audit, companyOf, isInsider, registerOrgRoutes } from "./orgs";
 import { hasPermission, opensConsoleFor, permissionsOf, registerPermissionRoutes } from "./permissions";
 import { registerOrgPeopleRoutes } from "./orgPeople";
+import { companyPlans, companyRates, registerWageRoutes, withCompanyRates } from "./wages";
 import { registerOffboardRoutes } from "./orgOffboard";
 import { registerPlanRequestRoutes, type ImportWorkspace } from "./planRequests";
 import { countEvent, recordError, registerOpsRoutes } from "./opsPage";
@@ -293,8 +294,12 @@ export function createApp(ports: Ports) {
     const settings = mailSettings(config, BRAND.name);
     await sendEmail(db, clock, settings, ports.mail, { to, subject, text, replyTo: settings.from, headers: {} }, null, null);
   };
-  registerOrgRoutes(app, { db, clock, http: ports.http, siteOrigin, notFound, email: orgEmail });
-  registerOrgPeopleRoutes(app, { db, clock, siteOrigin, notFound, email: orgEmail });
+  // After a wage change: every company plan's open connections end (one call per plan), so screens
+  // reload with the new rates. The change's audit row has already moved each plan's money epoch.
+  const refreshPlans = async (orgId: string) => { for (const id of await companyPlans(db, orgId)) await rooms.kickAll(id); };
+  registerOrgRoutes(app, { db, clock, http: ports.http, siteOrigin, notFound, email: orgEmail, refreshPlans });
+  registerOrgPeopleRoutes(app, { db, clock, siteOrigin, notFound, email: orgEmail, refreshPlans });
+  registerWageRoutes(app, { db, clock, notFound, refreshPlans });
   registerOffboardRoutes(app, { db, clock, rooms, notFound });
   registerOpsRoutes(app, { db, clock, config, mailOn: !!ports.mail });
   registerShareRoutes(app, shareDeps);
@@ -392,13 +397,21 @@ export function createApp(ports: Ports) {
     await rooms.kickAll(planId);
   }
 
+  /**
+   * A plan's people with their availability, as every path that sends or uses them gets it (then
+   * redacted per reader). Company plans: anyone without a rate on the plan gets the company's
+   * (theirs, else their department's; wages.ts).
+   */
   async function loadPeople(planId: string): Promise<Record<string, PersonAvailability>> {
     const rows = await db.all<{ name: string; availability: string }>(`SELECT name, availability FROM plan_people WHERE plan_id = ?`, [planId]);
-    const people: Record<string, PersonAvailability> = Object.fromEntries(rows.map((r) => [r.name, JSON.parse(r.availability) as PersonAvailability]));
+    let people: Record<string, PersonAvailability> = Object.fromEntries(rows.map((r) => [r.name, JSON.parse(r.availability) as PersonAvailability]));
+    let room: Awaited<ReturnType<typeof loadRoom>> | undefined;
+    const roomOnce = async () => (room === undefined ? (room = await loadRoom(db, planId)) : room);
+    people = await withCompanyRates(db, planId, people, async () => (await roomOnce())?.plan ?? null);
     // Busy hours from people's own connected calendars count as taken (step N3).
     if (await db.first(`SELECT 1 AS x FROM calendar_sources LIMIT 1`)) {
-      const room = await loadRoom(db, planId);
-      const names = [...new Set([...Object.keys(people), ...(room ? planPeople(room.plan) : [])])];
+      const r = await roomOnce();
+      const names = [...new Set([...Object.keys(people), ...(r ? planPeople(r.plan) : [])])];
       for (const [name, busy] of Object.entries(await busyByName(db, planId, names))) people[name] = { ...(people[name] ?? {}), busy };
     }
     return people;
@@ -589,6 +602,10 @@ export function createApp(ports: Ports) {
       const was = await db.first<{ availability: string }>(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = ?`, [id, name.toLowerCase()]);
       const rate = was ? (JSON.parse(was.availability) as PersonAvailability).rate : undefined;
       if (rate !== undefined) availability.rate = rate;
+    } else if (availability.rate !== undefined && a.org_id) {
+      // The company's rate sent back as it came (saving hours) stays the company's, not a plan rate.
+      const was = await db.first<{ availability: string }>(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = ?`, [id, name.toLowerCase()]);
+      if ((was ? (JSON.parse(was.availability) as PersonAvailability).rate : undefined) === undefined && (await companyRates(db, id, [name])).get(name) === availability.rate) delete availability.rate;
     }
     const count = await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM plan_people WHERE plan_id = ? AND name_key != ?`, [id, name.toLowerCase()]);
     if (Number(count?.n ?? 0) >= MAX_PLAN_PEOPLE) return c.json({ error: `A plan can list up to ${MAX_PLAN_PEOPLE} people.` }, 400);

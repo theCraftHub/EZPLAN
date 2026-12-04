@@ -13,6 +13,7 @@ import { loadRoom, newRoomJson } from "./room";
 import { recordActivity } from "./activity";
 import { notify } from "./notify";
 import { hasPermission, permissionsOf } from "./permissions";
+import { withCompanyRates } from "./wages";
 
 type PlanRow = { id: string; title: string; workspace_id: string; master_id: string | null; plan_key: string | null; kind: string; lead_dept: string | null; needs_depts: string };
 export interface MasterDeps {
@@ -50,7 +51,7 @@ async function partsFor(db: Db, m: NonNullable<Awaited<ReturnType<typeof loadMas
     let wageTotals: WageTotals | null = null;
     if (!allWages && levels[i] !== "none") {
       const time = (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [ids[i]!])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
-      wageTotals = wageTotalsOf(p.plan, { rates: ratesOf(await peopleOf(db, ids[i]!)), time, workWeek });
+      wageTotals = wageTotalsOf(p.plan, { rates: ratesOf(await peopleOf(db, ids[i]!, p.plan)), time, workWeek });
     }
     parts.push({ ...p, plan: planFor(p.plan, levels[i]!), ...(wageTotals ? { wageTotals } : {}) });
   }
@@ -58,8 +59,9 @@ async function partsFor(db: Db, m: NonNullable<Awaited<ReturnType<typeof loadMas
 }
 
 const planRow = (db: Db, id: string) => db.first<PlanRow>(`SELECT id, title, workspace_id, master_id, plan_key, kind, lead_dept, needs_depts FROM plans WHERE id = ?`, [id]);
-const peopleOf = async (db: Db, planId: string): Promise<Record<string, PersonAvailability>> =>
-  Object.fromEntries((await db.all<{ name: string; availability: string }>(`SELECT name, availability FROM plan_people WHERE plan_id = ?`, [planId])).map((r) => [r.name, JSON.parse(r.availability) as PersonAvailability]));
+/** A plan's people, with company rates for anyone without one on the plan (company plans; wages.ts). */
+const peopleOf = async (db: Db, planId: string, plan: Plan): Promise<Record<string, PersonAvailability>> =>
+  withCompanyRates(db, planId, Object.fromEntries((await db.all<{ name: string; availability: string }>(`SELECT name, availability FROM plan_people WHERE plan_id = ?`, [planId])).map((r) => [r.name, JSON.parse(r.availability) as PersonAvailability])), plan);
 
 /** The master and its plans as parts for the engine, with everyone's availability merged by name. */
 export async function loadMaster(db: Db, masterId: string): Promise<{ master: PlanRow; subs: PlanRow[]; parts: MasterPart[]; people: Record<string, PersonAvailability> } | null> {
@@ -72,7 +74,7 @@ export async function loadMaster(db: Db, masterId: string): Promise<{ master: Pl
     const room = await loadRoom(db, row.id);
     if (!room) continue;
     parts.push({ key: row.id === masterId ? MASTER_KEY : row.plan_key!, title: row.id === masterId ? "Whole building" : room.plan.title, plan: room.plan });
-    for (const [name, a] of Object.entries(await peopleOf(db, row.id))) if (!Object.keys(people).some((n) => n.toLowerCase() === name.toLowerCase())) people[name] = a;
+    for (const [name, a] of Object.entries(await peopleOf(db, row.id, room.plan))) if (!Object.keys(people).some((n) => n.toLowerCase() === name.toLowerCase())) people[name] = a;
   }
   return { master, subs, parts, people };
 }

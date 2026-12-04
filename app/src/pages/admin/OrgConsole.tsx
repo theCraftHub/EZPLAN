@@ -237,7 +237,7 @@ const ACTIONS: { key: BulkAction; label: string }[] = [
   { key: "deactivate", label: "Deactivate" },
   { key: "reactivate", label: "Reactivate" },
 ];
-const VERB: Record<BulkAction, string> = { role: "Change role", department: "Set department", workspace: "Move", resend: "Resend", cancel: "Cancel invites", deactivate: "Deactivate", reactivate: "Reactivate" };
+const VERB: Record<BulkAction, string> = { role: "Change role", department: "Set department", workspace: "Move", resend: "Resend", cancel: "Cancel invites", deactivate: "Deactivate", reactivate: "Reactivate", rate: "Set hourly rate" };
 
 function LinkList({ links }: { links: { email: string; link: string }[] }) {
   const [copied, setCopied] = useState("");

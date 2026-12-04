@@ -5,7 +5,7 @@
  * action is written to an append-only, hash-chained audit log.
  */
 import type { Hono } from "hono";
-import { BRAND, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
+import { BRAND, DEFAULT_WORK_WEEK, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
 import type { Clock, Db, HttpFetch, User } from "./ports";
 import { EMAIL_RE, INVITE_DAYS, maskEmail } from "./invites";
 import { randomToken, sha256 } from "./sessions";
@@ -13,6 +13,7 @@ import { notify } from "./notify";
 import { hmacHex, serverKey } from "./security";
 import { peopleOf, reclaimable } from "./orgPeople";
 import { assignProblem, consoleCan, consoleOf, everyonesPermissions, hasPermission, opensConsoleFor, permissionsOf, type Perms } from "./permissions";
+import { rateOf, storedRate } from "./wages";
 
 export const ORG_ROLES = ROLE_KEYS;
 export type OrgRole = RoleKey;
@@ -67,7 +68,17 @@ export async function isInsider(db: Db, orgId: string, email: string): Promise<b
   return !!(await db.first(`SELECT 1 AS x FROM org_domains WHERE org_id = ? AND domain = ? AND verified_at IS NOT NULL`, [orgId, e.split("@")[1] ?? ""]));
 }
 
-export interface OrgDeps { db: Db; clock: Clock; http: HttpFetch; siteOrigin: string; notFound: { error: string } }
+export interface OrgDeps {
+  db: Db; clock: Clock; http: HttpFetch; siteOrigin: string; notFound: { error: string };
+  /** After a change to company wages or who has them: company plans reload their people (wages.ts). */
+  refreshPlans?: (orgId: string) => Promise<void>;
+}
+
+/** The company's standard hours a week (its first workspace's work week). */
+export async function standardHours(db: Db, orgId: string): Promise<number> {
+  const ww = (await db.first<{ work_week: string }>(`SELECT work_week FROM workspaces WHERE org_id = ? ORDER BY created_at LIMIT 1`, [orgId]))?.work_week;
+  try { return Number((JSON.parse(ww || "{}") as { hoursPerWeek?: unknown }).hoursPerWeek) || DEFAULT_WORK_WEEK.hoursPerWeek; } catch { return DEFAULT_WORK_WEEK.hoursPerWeek; }
+}
 
 type OrgRow = { id: string; name: string; industry: string | null; seats: number; settings: string; onboarding: string; created_at: number };
 export const orgOf = (db: Db, id: string) => db.first<OrgRow>(`SELECT * FROM organizations WHERE id = ?`, [id]);
@@ -137,8 +148,15 @@ export async function syncAccess(db: Db, orgId: string, userId: string): Promise
 
 // ---------------------------------------------------------------- invites
 
-export interface InviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[] }
-export interface InviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added: PermissionKey[]; ok: boolean; problem?: string }
+/** `hourlyRate`: from a wage or salary column (wage holders only); `wageText`: such a cell that couldn't be read. */
+export interface InviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[]; hourlyRate?: number | null; wageText?: string }
+export interface InviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added: PermissionKey[]; ok: boolean; problem?: string;
+  /** Only in checks made by wage holders (nobody else gets an hourlyRate field). */
+  hourlyRate?: number | null }
+
+/** Why an uploaded wage can't be used. */
+export const NO_WAGE_ACCESS = "Only people with wage access can set wages.";
+const badWage = (text: string) => `Wage “${text.slice(0, 40)}” isn't an hourly rate from 0 to 100,000.`;
 
 /** Checks a batch of invites without changing anything (the dry run), row by row. */
 export async function checkInvites(db: Db, now: number, orgId: string, by: Perms, rows: InviteRequest[]): Promise<{ rows: InviteCheck[]; seatsLeft: number }> {
@@ -151,8 +169,17 @@ export async function checkInvites(db: Db, now: number, orgId: string, by: Perms
   for (const r of rows.slice(0, 1000)) {
     const email = String(r.email ?? "").trim().toLowerCase();
     const role = (ORG_ROLES as readonly string[]).includes(r.role ?? "") ? (r.role as OrgRole) : "member";
-    const row: InviteCheck = { email, name: (r.name ?? "").trim().slice(0, 80) || null, role, department: (r.department ?? "").trim().slice(0, 60) || null, workspaceId: r.workspaceId && workspaces.has(r.workspaceId) ? r.workspaceId : ([...workspaces][0] ?? null), added: Array.isArray(r.added) ? [...new Set(r.added.filter(isPermissionKey))] : [], ok: false };
+    const row: InviteCheck = { email, name: (r.name ?? "").trim().slice(0, 80) || null, role, department: (r.department ?? "").trim().slice(0, 60) || null, workspaceId: r.workspaceId && workspaces.has(r.workspaceId) ? r.workspaceId : ([...workspaces][0] ?? null), added: Array.isArray(r.added) ? [...new Set(r.added.filter(isPermissionKey))] : [], ok: false, ...(hasPermission(by, "finance.wages") ? { hourlyRate: null } : {}) };
     const fail = (problem: string) => out.push({ ...row, problem });
+    // Wages: only from wage holders (for anyone else the rest of the row still goes ahead, without it).
+    let wageNote: string | undefined;
+    const wageGiven = (r.hourlyRate !== undefined && r.hourlyRate !== null) || (typeof r.wageText === "string" && r.wageText.trim() !== "");
+    if (wageGiven && !hasPermission(by, "finance.wages")) wageNote = NO_WAGE_ACCESS;
+    else if (wageGiven) {
+      const rate = typeof r.wageText === "string" && r.wageText.trim() ? null : rateOf(r.hourlyRate);
+      if (rate === null) { fail(badWage(typeof r.wageText === "string" && r.wageText.trim() ? r.wageText.trim() : String(r.hourlyRate))); continue; }
+      row.hourlyRate = rate;
+    }
     if (!EMAIL_RE.test(email) || email.length > 254) { fail("Not an email address."); continue; }
     if (seen.has(email)) { fail("Listed twice; kept the first."); continue; }
     seen.add(email);
@@ -168,7 +195,7 @@ export async function checkInvites(db: Db, now: number, orgId: string, by: Perms
       if (seatsLeft <= 0) { fail("No seats left. Add seats in Licenses, or free one."); continue; }
       seatsLeft--;
     }
-    out.push({ ...row, ok: true });
+    out.push({ ...row, ok: true, ...(wageNote ? { problem: wageNote } : {}) });
   }
   return { rows: out, seatsLeft };
 }
@@ -177,8 +204,8 @@ async function createInvite(db: Db, d: OrgDeps, org: OrgRow, by: User, r: Invite
   const token = randomToken();
   const now = d.clock.now();
   await db.run(
-    `INSERT INTO org_invites (id, org_id, token_hash, email, name, role, department, workspace_id, created_by, created_at, expires_at, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [crypto.randomUUID(), org.id, await sha256(token), r.email, r.name, r.role, r.department, r.workspaceId, by.id, now, now + INVITE_DAYS * 86_400_000, JSON.stringify(r.added)],
+    `INSERT INTO org_invites (id, org_id, token_hash, email, name, role, department, workspace_id, created_by, created_at, expires_at, added, hourly_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [crypto.randomUUID(), org.id, await sha256(token), r.email, r.name, r.role, r.department, r.workspaceId, by.id, now, now + INVITE_DAYS * 86_400_000, JSON.stringify(r.added), r.hourlyRate ?? null],
   );
   const link = `${d.siteOrigin}/join/${token}`;
   await sendEmail(r.email, `${by.name} invited you to ${org.name} on ${BRAND.name}`, `${by.name} invited you to join ${org.name} on ${BRAND.name} as ${ORG_ROLE_WORD[r.role]}.\n\nJoin: ${link}\n\nThe link works once, for ${r.email}, for ${INVITE_DAYS} days.`);
@@ -204,8 +231,8 @@ export type OnboardingStep = (typeof ONBOARDING_STEPS)[number];
 export interface Onboarding { step?: OnboardingStep; email?: string; people?: InviteRequest[]; firstPlanId?: string | null; done?: boolean; liveAt?: number }
 
 const str = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
-/** The people list as saved between steps: only known fields, trimmed, at most 1,000 rows. */
-function cleanPeople(v: unknown): InviteRequest[] | null {
+/** The people list as saved between steps: only known fields, trimmed, at most 1,000 rows. Wages only from wage holders. */
+function cleanPeople(v: unknown, wages: boolean): InviteRequest[] | null {
   if (!Array.isArray(v) || v.length > 1000) return null;
   const out: InviteRequest[] = [];
   for (const r of v as Record<string, unknown>[]) {
@@ -217,11 +244,16 @@ function cleanPeople(v: unknown): InviteRequest[] | null {
     if (workspaceId) row.workspaceId = workspaceId;
     if (typeof r.role === "string" && (ORG_ROLES as readonly string[]).includes(r.role)) row.role = r.role as OrgRole;
     if (Array.isArray(r.added) && r.added.every(isPermissionKey) && r.added.length) row.added = [...new Set(r.added as PermissionKey[])];
+    if (wages && typeof r.hourlyRate === "number") row.hourlyRate = r.hourlyRate;
+    if (wages && typeof r.wageText === "string" && r.wageText.trim()) row.wageText = r.wageText.trim().slice(0, 40);
     out.push(row);
   }
   return out;
 }
 export const onboardingOf = (org: OrgRow): Onboarding => { try { return JSON.parse(org.onboarding || "{}") as Onboarding; } catch { return {}; } };
+/** Onboarding progress as sent to someone: wages in the saved people list only for wage holders. */
+const onboardingFor = (ob: Onboarding, p: Perms): Onboarding =>
+  hasPermission(p, "finance.wages") || !ob.people ? ob : { ...ob, people: ob.people.map(({ hourlyRate: _r, wageText: _t, ...rest }) => rest) };
 
 /** Numbers for the console's Overview. */
 async function orgStats(db: Db, orgId: string, now: number) {
@@ -298,7 +330,9 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     return c.json({
       id: x.org.id, name: x.org.name, industry: x.org.industry, role: x.role, customRole: x.p.customRole,
       seats: { total: Number(x.org.seats), taken: await seatsTaken(db, x.org.id, now) },
-      workspaces, rules: rulesOf(x.org.settings), onboarding: onboardingOf(x.org), stats: await orgStats(db, x.org.id, now),
+      workspaces, rules: rulesOf(x.org.settings), onboarding: onboardingFor(onboardingOf(x.org), x.p), stats: await orgStats(db, x.org.id, now),
+      // The company's standard week (its first workspace's), for converting annual salaries in uploads.
+      hoursPerWeek: await standardHours(db, x.org.id),
       domains: domains.map((r) => ({ domain: r.domain, record: `${BRAND.name.toLowerCase()}-verify=${r.token}`, verified: !!r.verified_at, verifiedAt: r.verified_at === null ? null : Number(r.verified_at) })),
       can: consoleCan(x.p),
     });
@@ -334,12 +368,13 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const links = [];
     for (const r of check.rows.filter((r) => r.ok)) links.push({ ...(await createInvite(db, d, x.org, user, r, d.email)), role: r.role });
     const extra = check.rows.filter((r) => r.ok && r.added.length).map((r) => ({ email: r.email, added: r.added }));
-    if (links.length) await audit(db, clock.now(), x.org.id, actor(user), "people.invited", `${links.length} ${links.length === 1 ? "person" : "people"}`, { emails: links.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}) });
+    const wages = check.rows.filter((r) => r.ok && typeof r.hourlyRate === "number").length;
+    if (links.length) await audit(db, clock.now(), x.org.id, actor(user), "people.invited", `${links.length} ${links.length === 1 ? "person" : "people"}`, { emails: links.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}), ...(wages ? { wages } : {}) });
     return c.json({ invited: links, skipped: check.rows.filter((r) => !r.ok) }, 201);
   });
 
   const inviteFor = async (token: string) =>
-    token && token.length <= 100 ? db.first<{ id: string; org_id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; expires_at: number; accepted_by: string | null; revoked_at: number | null; org_name: string; inviter: string | null }>(
+    token && token.length <= 100 ? db.first<{ id: string; org_id: string; email: string; name: string | null; role: OrgRole; added: string; hourly_rate: number | null; department: string | null; workspace_id: string | null; expires_at: number; accepted_by: string | null; revoked_at: number | null; org_name: string; inviter: string | null }>(
       `SELECT i.*, o.name AS org_name, u.name AS inviter FROM org_invites i JOIN organizations o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.created_by WHERE i.token_hash = ?`, [await sha256(token)]) : null;
   const problem = (i: NonNullable<Awaited<ReturnType<typeof inviteFor>>>, user: User) =>
     i.revoked_at ? "This invite was cancelled. Ask for a new one." : i.accepted_by && i.accepted_by !== user.id ? "This invite has already been used. Ask for a new one." : !i.accepted_by && Number(i.expires_at) <= clock.now() ? "This invite has expired. Ask for a new one." : i.email.toLowerCase() !== user.email.toLowerCase() ? `This invite is for ${maskEmail(i.email)}. Sign in with that address to accept it.` : null;
@@ -361,10 +396,13 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     if (!i.accepted_by) {
       const now = clock.now();
       await db.batch([
-        { sql: `INSERT INTO org_members (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, added, removed, custom_role) VALUES (?, ?, ?, 'active', ?, ?, 'invite', ?, ?, ?, '[]', NULL) ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role, status = 'active', department = excluded.department, workspaces = excluded.workspaces, added = excluded.added, removed = '[]', custom_role = NULL, deactivated_at = NULL`, params: [i.org_id, user.id, i.role, i.department, JSON.stringify(i.workspace_id ? [i.workspace_id] : []), now, now, JSON.stringify(extraOf(i.role, i.added))] },
+        // A wage the invite carries becomes theirs (someone coming back keeps theirs otherwise).
+        { sql: `INSERT INTO org_members (org_id, user_id, role, status, department, workspaces, source, joined_at, last_active_at, added, removed, custom_role, hourly_rate) VALUES (?, ?, ?, 'active', ?, ?, 'invite', ?, ?, ?, '[]', NULL, ?) ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role, status = 'active', department = excluded.department, workspaces = excluded.workspaces, added = excluded.added, removed = '[]', custom_role = NULL, deactivated_at = NULL, hourly_rate = COALESCE(excluded.hourly_rate, org_members.hourly_rate)`, params: [i.org_id, user.id, i.role, i.department, JSON.stringify(i.workspace_id ? [i.workspace_id] : []), now, now, JSON.stringify(extraOf(i.role, i.added)), storedRate(i.hourly_rate)] },
         { sql: `UPDATE org_invites SET accepted_by = ?, accepted_at = ? WHERE id = ?`, params: [user.id, now, i.id] },
       ]);
       await syncAccess(db, i.org_id, user.id);
+      // Joining with a rate (their own or their department's) can give company plans' people one.
+      if (storedRate(i.hourly_rate) !== null || (i.department && (await db.first(`SELECT 1 AS x FROM org_departments WHERE org_id = ? AND name_key = ? AND hourly_rate IS NOT NULL`, [i.org_id, i.department.trim().toLowerCase()])))) await d.refreshPlans?.(i.org_id);
       const extra = extraOf(i.role, i.added);
       await audit(db, now, i.org_id, actor(user), "person.joined", user.email, { role: i.role, ...(extra.length ? { added: extra } : {}) });
       // People who manage the whole company's people hear about it.
@@ -425,7 +463,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     }
     if (b.email !== undefined) next.email = str(b.email, 254) ?? "";
     if (b.people !== undefined) {
-      const people = cleanPeople(b.people);
+      const people = cleanPeople(b.people, hasPermission(x.p, "finance.wages"));
       if (!people) return c.json({ error: "The people list isn't valid (up to 1,000 people)." }, 400);
       next.people = people;
     }
@@ -435,7 +473,7 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
       next.firstPlanId = id;
     }
     await db.run(`UPDATE organizations SET onboarding = ? WHERE id = ?`, [JSON.stringify(next), x.org.id]);
-    return c.json({ onboarding: next });
+    return c.json({ onboarding: onboardingFor(next, x.p) });
   });
 
   // Rules: one of the presets; each change is in the audit log.
@@ -471,7 +509,8 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     for (const r of check.rows.filter((r) => r.ok)) invited.push({ ...(await createInvite(db, d, x.org, user, r, d.email)), name: r.name, role: r.role });
     const now = clock.now();
     const extra = check.rows.filter((r) => r.ok && r.added.length).map((r) => ({ email: r.email, added: r.added }));
-    if (invited.length) await audit(db, now, x.org.id, actor(user), "people.invited", `${invited.length} ${invited.length === 1 ? "person" : "people"}`, { emails: invited.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}) });
+    const wages = check.rows.filter((r) => r.ok && typeof r.hourlyRate === "number").length;
+    if (invited.length) await audit(db, now, x.org.id, actor(user), "people.invited", `${invited.length} ${invited.length === 1 ? "person" : "people"}`, { emails: invited.map((l) => l.email), ...(extra.length ? { permissions: extra } : {}), ...(wages ? { wages } : {}) });
     await db.run(`UPDATE organizations SET onboarding = ? WHERE id = ?`, [JSON.stringify({ ...ob, step: "live", done: true, liveAt: now }), x.org.id]);
     await audit(db, now, x.org.id, actor(user), "org.live", x.org.name, { invited: invited.length, skipped: skipped.length, rules: rulesOf(x.org.settings).preset });
     return c.json({ invited, skipped }, 201);

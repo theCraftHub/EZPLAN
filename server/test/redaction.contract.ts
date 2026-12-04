@@ -61,28 +61,28 @@ export function redactionContract(hostName: string, factory: HostFactory) {
     };
     const t1 = async () => ((await get(`/api/plans/${plan}`, OWNER)).body.plan.phases[0].tasks as { id: string; title: string; cost?: unknown }[]).find((t) => t.id === "T1")!;
 
-    /** Every path that sends this plan's data, as this person reads it. */
-    const everything = async (user: string) => {
+    /** Every path that sends this plan's (or another plan's) data, as this person reads it. */
+    const everything = async (user: string, id = plan) => {
       const out: { path: string; text: string }[] = [];
       const add = async (path: string, r: Promise<{ status: number; text: string }>) => {
         const x = await r;
         if (x.status < 400) out.push({ path, text: x.text });
       };
-      await add("detail", get(`/api/plans/${plan}`, user));
-      await add("versions", get(`/api/plans/${plan}/versions`, user));
-      await add("export", get(`/api/plans/${plan}/export`, user));
+      await add("detail", get(`/api/plans/${id}`, user));
+      await add("versions", get(`/api/plans/${id}/versions`, user));
+      await add("export", get(`/api/plans/${id}/export`, user));
       await add("master", get(`/api/masters/${master}`, user));
       await add("master activity", get(`/api/masters/${master}/activity`, user));
-      await add("report", req("POST", `/api/plans/${plan}/report`, {}, user));
-      await add("ai report", req("POST", `/api/plans/${plan}/report`, { ai: true }, user));
-      await add("status updates", get(`/api/plans/${plan}/status-updates`, user));
-      await add("time", get(`/api/plans/${plan}/time`, user));
-      await add("time csv", get(`/api/plans/${plan}/time.csv`, user));
+      await add("report", req("POST", `/api/plans/${id}/report`, {}, user));
+      await add("ai report", req("POST", `/api/plans/${id}/report`, { ai: true }, user));
+      await add("status updates", get(`/api/plans/${id}/status-updates`, user));
+      await add("time", get(`/api/plans/${id}/time`, user));
+      await add("time csv", get(`/api/plans/${id}/time.csv`, user));
       await add("plans", get(`/api/plans`, user));
-      await add("activity", get(`/api/plans/${plan}/activity`, user));
-      await add("trash", get(`/api/plans/${plan}/trash`, user));
-      await add("ai", get(`/api/plans/${plan}/ai`, user));
-      await add("calendar", get(`/api/plans/${plan}/calendar.ics`, user));
+      await add("activity", get(`/api/plans/${id}/activity`, user));
+      await add("trash", get(`/api/plans/${id}/trash`, user));
+      await add("ai", get(`/api/plans/${id}/ai`, user));
+      await add("calendar", get(`/api/plans/${id}/calendar.ics`, user));
       await add("notifications", get(`/api/notifications`, user));
       const feed = (await req("POST", "/api/me/calendar-feed", {}, user)).body.url as string | undefined;
       if (feed) await add("calendar feed", get(new URL(feed).pathname));
@@ -421,6 +421,42 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       // Without the marker the AI wording is used.
       const plain = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend calmly").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
       expect((await req("POST", `/api/plans/${plain}/report`, { ai: true }, OWNER)).body.source).toBe("ai");
+    });
+
+    it("company wages: a member's and a department's rate reach only wage holders, on plans and on every company route", async () => {
+      // Sentinel rates set directly (above the 100,000 limit): Mia's own, and Field Ops' default.
+      await host.sql!(`UPDATE org_members SET hourly_rate = 123457 WHERE org_id = ? AND user_id = 'u-rm'`, [org]);
+      await host.sql!(`INSERT INTO org_departments (org_id, name_key, name, hourly_rate, updated_by, updated_at) VALUES (?, 'field ops', 'Field Ops', 123457, 'u-rf', 0)`, [org]);
+      const scan = (await req("POST", "/api/plans", { workspaceId: ws, text: "---\nrakuplan: 1\ntitle: Wage scan\ncurrency: USD\nstart: 2027-01-04\n---\n## P1: Work\n- [ ] T1: Count stock (2d) @Mia" }, OWNER)).body.id as string;
+      // A wages holder gets the company rate on the plan; the Owner here holds wages too.
+      expect((await get(`/api/plans/${scan}`, FIN)).body.people.Mia.rate).toBe(123457);
+      expect((await get(`/api/orgs/${org}/departments`, FIN)).body.departments).toContainEqual(expect.objectContaining({ name: "Field Ops", hourlyRate: 123457 }));
+      // The Admin (console, manages the workspace, no wages) and Mia herself (her plan's editor).
+      const orgRoutes = async (user: string) => {
+        const out: { path: string; text: string }[] = [];
+        const add = async (path: string, r: Promise<{ status: number; text: string }>) => { const x = await r; if (x.status < 400) out.push({ path, text: x.text }); };
+        await add("org", get(`/api/orgs/${org}`, user));
+        await add("org people", get(`/api/orgs/${org}/people`, user));
+        await add("org person", get(`/api/orgs/${org}/people/u-rm`, user));
+        await add("departments", get(`/api/orgs/${org}/departments`, user));
+        await add("audit", get(`/api/orgs/${org}/audit`, user));
+        await add("audit csv", get(`/api/orgs/${org}/audit?format=csv`, user));
+        await add("bulk preview", req("POST", `/api/orgs/${org}/people/bulk`, { action: "department", ids: ["u-rm"], value: "Yard", dryRun: true }, user));
+        await add("invite preview", req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "new@redact.test", hourlyRate: 123457 }], dryRun: true }, user));
+        await add("me", get(`/api/me`, user));
+        await add("orgs", get(`/api/orgs`, user));
+        return out;
+      };
+      for (const u of [ADMIN, MEM]) {
+        const plans = await everything(u, scan);
+        if (u === ADMIN) expect(plans.map((t) => t.path)).toContain("detail");
+        const routes = await orgRoutes(u);
+        expectNone([...plans, ...routes]);
+        // Not even an empty rate field.
+        for (const t of routes) expect([t.path, t.text.includes("hourlyRate")]).toEqual([t.path, false]);
+      }
+      expect((await orgRoutes(ADMIN)).map((t) => t.path)).toEqual(expect.arrayContaining(["org people", "departments", "bulk preview", "invite preview"]));
+      for (const u of [ADMIN, MEM]) expect([u, (await req("PUT", `/api/orgs/${org}/departments`, { departments: [{ name: "Field Ops", hourlyRate: 1 }] }, u)).status >= 400]).toEqual([u, true]);
     });
   });
 }

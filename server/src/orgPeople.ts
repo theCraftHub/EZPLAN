@@ -6,13 +6,14 @@
  */
 import type { Hono } from "hono";
 import { BRAND } from "@rakuplan/shared";
-import type { Clock, Db, User } from "./ports";
+import type { Clock, Db, SqlStatement, User } from "./ports";
 import { INVITE_DAYS } from "./invites";
 import { endAllSessions, randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
 import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
 import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
 import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
+import { hasWages, rateOf, rateWord, storedRate } from "./wages";
 
 export const UNDO_HOURS = 24;
 export const INACTIVE_DAYS = 60;
@@ -38,14 +39,17 @@ export interface PersonEntry {
   lastActiveAt: number | null;
   /** Whether this entry holds a seat now. */
   seat: boolean;
+  /** Their company hourly rate (or the one their invite carries): only in lists for `finance.wages` holders. */
+  hourlyRate?: number | null;
 }
 
-type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; added: string; removed: string; custom_name: string | null; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null };
-type InviteRow = { id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; created_at: number; expires_at: number; revoked_at: number | null };
+type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; added: string; removed: string; custom_name: string | null; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null; hourly_rate: number | null };
+type InviteRow = { id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; created_at: number; expires_at: number; revoked_at: number | null; hourly_rate: number | null };
 
 const list = (json: string | null | undefined): string[] => { try { const v = JSON.parse(json || "[]") as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };
 
-export async function peopleOf(db: Db, orgId: string, now: number): Promise<PersonEntry[]> {
+/** Everyone and their open invites. `o.rates`: include hourly rates (only for `finance.wages` holders). */
+export async function peopleOf(db: Db, orgId: string, now: number, o: { rates?: boolean } = {}): Promise<PersonEntry[]> {
   const members = await db.all<MemberRow>(`SELECT om.*, u.name, u.email, r.name AS custom_name FROM org_members om JOIN users u ON u.id = om.user_id LEFT JOIN org_roles r ON r.id = om.custom_role WHERE om.org_id = ? ORDER BY lower(u.name)`, [orgId]);
   const joined = new Set(members.filter((m) => m.status === "active").map((m) => m.email.toLowerCase()));
   const invites = await db.all<InviteRow>(`SELECT * FROM org_invites WHERE org_id = ? AND accepted_by IS NULL AND revoked_at IS NULL ORDER BY created_at`, [orgId]);
@@ -54,6 +58,7 @@ export async function peopleOf(db: Db, orgId: string, now: number): Promise<Pers
     department: m.department, workspaces: JSON.parse(m.workspaces) as string[], source: m.source,
     joinedAt: Number(m.joined_at), lastActiveAt: m.last_active_at === null ? null : Number(m.last_active_at),
     seat: m.status === "active" && usesSeat(m.role),
+    ...(o.rates ? { hourlyRate: storedRate(m.hourly_rate) } : {}),
   }));
   const seenInvite = new Set<string>();
   for (const i of [...invites].reverse()) { // newest invite per address wins
@@ -65,6 +70,7 @@ export async function peopleOf(db: Db, orgId: string, now: number): Promise<Pers
       id: `invite:${i.id}`, kind: "invite", name: i.name ?? i.email, email: i.email, role: i.role, customRole: null, added: list(i.added), removed: [], status: live ? "invited" : "expired",
       department: i.department, workspaces: i.workspace_id ? [i.workspace_id] : [], source: "invite",
       joinedAt: null, lastActiveAt: null, seat: live && usesSeat(i.role),
+      ...(o.rates ? { hourlyRate: storedRate(i.hourly_rate) } : {}),
     });
   }
   return out;
@@ -76,21 +82,28 @@ export const reclaimable = (people: PersonEntry[], now: number) =>
 
 // ---------------------------------------------------------------- changes to many people at once
 
-export const BULK_ACTIONS = ["role", "department", "workspace", "deactivate", "reactivate", "resend", "cancel"] as const;
+export const BULK_ACTIONS = ["role", "department", "workspace", "deactivate", "reactivate", "resend", "cancel", "rate"] as const;
 export type BulkAction = (typeof BULK_ACTIONS)[number];
 export interface BulkChange { id: string; name: string; email: string; from: string; to: string }
 export interface BulkSkip { id: string; name: string; email: string; reason: string }
+// A "rate" batch keeps only who and their rate before (`hourly_rate`): undo puts back just that.
 type Snapshot =
-  | { kind: "person"; userId: string; role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null; added?: string; removed?: string; custom_role?: string | null }
-  | { kind: "invite"; id: string; role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number; added?: string };
+  | { kind: "person"; userId: string; role: OrgRole; status: string; department: string | null; workspaces: string; deactivated_at: number | null; added?: string; removed?: string; custom_role?: string | null; hourly_rate?: number | null }
+  | { kind: "invite"; id: string; role: OrgRole; department: string | null; workspace_id: string | null; revoked_at: number | null; expires_at: number; added?: string; hourly_rate?: number | null };
 
-export interface BulkDeps { db: Db; clock: Clock; siteOrigin: string; email: (to: string, subject: string, text: string) => Promise<void> }
+export interface BulkDeps {
+  db: Db; clock: Clock; siteOrigin: string; email: (to: string, subject: string, text: string) => Promise<void>;
+  /** After a change to company wages or who holds them: company plans reload their people (wages.ts). */
+  refreshPlans?: (orgId: string) => Promise<void>;
+}
 
 /** The permission each bulk action needs (checked for the actor, and per person for department limits). */
 export const BULK_NEEDS: Record<BulkAction, { key: PermissionKey; resend?: true }> = {
   role: { key: "people.edit" }, department: { key: "people.edit" }, workspace: { key: "people.edit" },
   deactivate: { key: "people.offboard" }, reactivate: { key: "people.offboard" },
   resend: { key: "people.invite", resend: true }, cancel: { key: "people.invite" },
+  // Wages are company-wide (never limited to a department) and reach everyone, the Owner included.
+  rate: { key: "finance.wages" },
 };
 /** Whether someone may use a bulk action at all (department limits are checked per person). */
 const mayBulk = (p: Perms, action: BulkAction) => p.set.has(BULK_NEEDS[action].key) && (BULK_NEEDS[action].resend || BULK_NEEDS[action].key !== "people.invite" || !p.resendOnly);
@@ -98,9 +111,9 @@ const mayBulk = (p: Perms, action: BulkAction) => p.set.has(BULK_NEEDS[action].k
 const statusWord = (p: PersonEntry) => ({ active: "Active", invited: "Invited", expired: "Invite expired", deactivated: "Deactivated" })[p.status];
 
 /** Works out what one bulk action would do to each chosen entry; changes nothing. */
-export async function planBulk(db: Db, now: number, orgId: string, actor: User, actorP: Perms, action: BulkAction, ids: string[], value: string | undefined) {
+export async function planBulk(db: Db, now: number, orgId: string, actor: User, actorP: Perms, action: BulkAction, ids: string[], value: string | undefined, rate: number | null = null) {
   const org = (await orgOf(db, orgId))!;
-  const people = await peopleOf(db, orgId, now);
+  const people = await peopleOf(db, orgId, now, { rates: action === "rate" });
   const byId = new Map(people.map((p) => [p.id, p]));
   const wsNames = new Map((await db.all<{ id: string; name: string }>(`SELECT id, name FROM workspaces WHERE org_id = ?`, [orgId])).map((w) => [w.id, w.name]));
   const perms = new Map((await everyonesPermissions(db, orgId, true)).map((m) => [m.userId, m]));
@@ -116,6 +129,14 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
     if (!p) { skipped.push({ id, name: "Unknown", email: "", reason: "Not in this company." }); continue; }
     const skip = (reason: string) => skipped.push({ id, name: p.name, email: p.email, reason });
     const change = (from: string, to: string) => { changes.push({ id, name: p.name, email: p.email, from, to }); touched.push(p); };
+    if (action === "rate") {
+      // Anyone in the company, joined or invited: the rate is theirs, not a permission.
+      if (!hasPermission(actorP, "finance.wages")) { skip("Only people with wage access can set wages."); continue; }
+      const was = p.hourlyRate ?? null;
+      if (was === rate) { skip(rate === null ? "Has no rate." : "Already has that rate."); continue; }
+      change(rateWord(was), rateWord(rate));
+      continue;
+    }
     if (action === "resend" || action === "cancel") {
       if (p.kind !== "invite") { skip("Already joined."); continue; }
     } else if (p.kind === "invite" && (action === "deactivate" || action === "reactivate")) { skip("Hasn't joined yet. Cancel the invite instead."); continue; }
@@ -199,6 +220,31 @@ async function snapshot(db: Db, orgId: string, p: PersonEntry): Promise<Snapshot
   return { kind: "invite", id: p.id.slice(7), role: i.role, department: i.department, workspace_id: i.workspace_id, revoked_at: i.revoked_at === null ? null : Number(i.revoked_at), expires_at: Number(i.expires_at), added: i.added };
 }
 
+/**
+ * Sets many rates in a few statements: grouped by rate (a bulk change has one; its undo usually a
+ * few), 90 ids per statement (bound-parameter limits), all in one batch. Used invites only.
+ */
+async function setRates(db: Db, orgId: string, items: { kind: "person" | "invite"; id: string; rate: number | null }[]) {
+  const groups = new Map<string, { kind: "person" | "invite"; rate: number | null; ids: string[] }>();
+  for (const it of items) {
+    const key = `${it.kind}:${it.rate}`;
+    const g = groups.get(key) ?? { kind: it.kind, rate: it.rate, ids: [] };
+    g.ids.push(it.id);
+    groups.set(key, g);
+  }
+  const statements: SqlStatement[] = [];
+  for (const g of groups.values()) {
+    for (let i = 0; i < g.ids.length; i += 90) {
+      const ids = g.ids.slice(i, i + 90);
+      const marks = ids.map(() => "?").join(",");
+      statements.push(g.kind === "person"
+        ? { sql: `UPDATE org_members SET hourly_rate = ? WHERE org_id = ? AND user_id IN (${marks})`, params: [g.rate, orgId, ...ids] }
+        : { sql: `UPDATE org_invites SET hourly_rate = ? WHERE org_id = ? AND accepted_by IS NULL AND id IN (${marks})`, params: [g.rate, orgId, ...ids] });
+    }
+  }
+  if (statements.length) await db.batch(statements);
+}
+
 // ---------------------------------------------------------------- routes
 
 export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>, d: BulkDeps & { notFound: { error: string } }) {
@@ -214,7 +260,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const x = await consoleFor(c.req.param("id"), c.get("user"));
     if (!x) return c.json(d.notFound, 404);
     const now = clock.now();
-    const people = await peopleOf(db, x.org.id, now);
+    const people = await peopleOf(db, x.org.id, now, { rates: hasPermission(x.p, "finance.wages") });
     return c.json({ people, reclaimable: reclaimable(people, now).map((p) => p.id), inactiveDays: INACTIVE_DAYS });
   });
 
@@ -224,7 +270,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    const b = await c.req.json<{ action?: unknown; ids?: unknown; value?: unknown; dryRun?: unknown }>().catch(() => null);
+    const b = await c.req.json<{ action?: unknown; ids?: unknown; value?: unknown; rate?: unknown; dryRun?: unknown }>().catch(() => null);
     const action = (BULK_ACTIONS as readonly unknown[]).includes(b?.action) ? (b!.action as BulkAction) : null;
     if (!action) return c.json({ error: "Choose what to change." }, 400);
     if (!mayBulk(x.p, action)) return c.json({ error: "Your role can't make this change." }, 403);
@@ -232,10 +278,27 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (!ids.length) return c.json({ error: "Choose at least one person." }, 400);
     const value = typeof b?.value === "string" ? b.value : undefined;
     if (action === "role" && !(ORG_ROLES as readonly string[]).includes(value ?? "")) return c.json({ error: "Choose a role." }, 400);
+    // Set hourly rate: { rate: number | null } (null clears it).
+    const rate = action === "rate" && b?.rate !== null ? rateOf(b?.rate) : null;
+    if (action === "rate" && b?.rate !== null && rate === null) return c.json({ error: "Enter an hourly rate from 0 to 100,000, or clear it." }, 400);
     const now = clock.now();
-    const p = await planBulk(db, now, x.org.id, user, x.p, action, ids, value);
+    const p = await planBulk(db, now, x.org.id, user, x.p, action, ids, value, rate);
     if (b?.dryRun === true) return c.json({ dryRun: true, changes: p.changes, skipped: p.skipped });
     if (!p.changes.length) return c.json({ changes: [], skipped: p.skipped, undoId: null, links: [] });
+    if (action === "rate") {
+      // One statement per person in one batch (999 people stay quick); undo keeps each one's rate before.
+      const before: Snapshot[] = p.touched.map((t) => (t.kind === "person"
+        ? { kind: "person", userId: t.id, role: t.role, status: t.status, department: t.department, workspaces: JSON.stringify(t.workspaces), deactivated_at: null, hourly_rate: t.hourlyRate ?? null }
+        : { kind: "invite", id: t.id.slice(7), role: t.role, department: t.department, workspace_id: t.workspaces[0] ?? null, revoked_at: null, expires_at: 0, hourly_rate: t.hourlyRate ?? null }));
+      await setRates(db, x.org.id, p.touched.map((t) => ({ kind: t.kind, id: t.kind === "person" ? t.id : t.id.slice(7), rate })));
+      const undoId = crypto.randomUUID();
+      await db.run(`INSERT INTO undo_batches (id, org_id, actor_id, action, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`, [undoId, x.org.id, user.id, action, JSON.stringify(before), now]);
+      const n = `${p.changes.length} ${p.changes.length === 1 ? "person" : "people"}`;
+      // Never the amount: Auditors read the log.
+      await audit(db, now, x.org.id, who(user), "people.rate", n, { summary: `changed the hourly rate for ${n}`, emails: p.changes.map((ch) => ch.email), skipped: p.skipped.length });
+      await d.refreshPlans?.(x.org.id);
+      return c.json({ changes: p.changes, skipped: p.skipped, undoId, undoUntil: now + UNDO_HOURS * 3_600_000, links: [] });
+    }
 
     const before = await Promise.all(p.touched.map((t) => snapshot(db, x.org.id, t)));
     const links: { email: string; link: string }[] = [];
@@ -274,6 +337,8 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
       await db.run(`INSERT INTO undo_batches (id, org_id, actor_id, action, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`, [undoId, x.org.id, user.id, action, JSON.stringify(before), now]);
     }
     await audit(db, now, x.org.id, who(user), `people.${action}`, `${p.changes.length} ${p.changes.length === 1 ? "person" : "people"}`, { value: action === "workspace" ? p.wsNames.get(value ?? "") : value ?? null, emails: p.changes.map((ch) => ch.email), skipped: p.skipped.length });
+    // Departments and who is active decide department rates on company plans.
+    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await d.refreshPlans?.(x.org.id);
     return c.json({ changes: p.changes, skipped: p.skipped, undoId, undoUntil: undoId ? now + UNDO_HOURS * 3_600_000 : null, links });
   });
 
@@ -282,7 +347,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const user = c.get("user");
     const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
-    if (!x.p.set.has("people.edit") && !x.p.set.has("people.offboard") && !x.p.set.has("people.invite")) return c.json({ error: "Your role can't undo changes." }, 403);
+    if (!x.p.set.has("people.edit") && !x.p.set.has("people.offboard") && !x.p.set.has("people.invite") && !x.p.set.has("finance.wages")) return c.json({ error: "Your role can't undo changes." }, 403);
     const batch = await db.first<{ id: string; action: string; payload: string; created_at: number; undone_at: number | null }>(`SELECT * FROM undo_batches WHERE id = ? AND org_id = ?`, [c.req.param("batch"), x.org.id]);
     const now = clock.now();
     if (!batch) return c.json({ error: "That change can't be found." }, 404);
@@ -291,6 +356,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (Number(batch.created_at) < now - UNDO_HOURS * 3_600_000) return c.json({ error: `Changes can be undone for ${UNDO_HOURS} hours. This one is older.` }, 409);
     const action = batch.action as BulkAction;
     const all = JSON.parse(batch.payload) as Snapshot[];
+    if (action === "rate") return c.json(await undoRates(x.org.id, x.p, user, batch.id, all, now));
     // Undo re-checks the grant rules for each person, as if making the change now; anyone who fails is skipped.
     const current = new Map((await everyonesPermissions(db, x.org.id, true)).map((m) => [m.userId, m]));
     const need0 = BULK_NEEDS[action] ?? BULK_NEEDS.role;
@@ -355,15 +421,40 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (!before.length) return c.json({ ok: true, restored: 0, skipped });
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batch.id]);
     await audit(db, now, x.org.id, who(user), "people.undo", `${before.length} ${before.length === 1 ? "person" : "people"}`, { undid: batch.action, ...(skipped.length ? { skipped: skipped.length } : {}) });
+    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await d.refreshPlans?.(x.org.id);
     return c.json({ ok: true, restored: before.length, ...(skipped.length ? { skipped } : {}) });
   });
+
+  /**
+   * Undoing "Set hourly rate": each person (or invite) gets their rate before back, re-checked as if
+   * setting it now (wage access, still in the company, an invite not yet used). No seats involved.
+   */
+  async function undoRates(orgId: string, actorP: Perms, user: User, batchId: string, all: Snapshot[], now: number) {
+    const skipped: { id: string; reason: string }[] = [];
+    const members = new Set((await db.all<{ user_id: string }>(`SELECT user_id FROM org_members WHERE org_id = ?`, [orgId])).map((r) => r.user_id));
+    const invites = new Set((await db.all<{ id: string }>(`SELECT id FROM org_invites WHERE org_id = ? AND accepted_by IS NULL`, [orgId])).map((r) => r.id));
+    const back: Snapshot[] = [];
+    for (const s of all) {
+      const id = s.kind === "person" ? s.userId : `invite:${s.id}`;
+      if (!hasPermission(actorP, "finance.wages")) skipped.push({ id, reason: "Only people with wage access can set wages." });
+      else if (s.kind === "person" ? !members.has(s.userId) : !invites.has(s.id)) skipped.push({ id, reason: s.kind === "person" ? "Not in this company any more." : "That invite is gone." });
+      else back.push(s);
+    }
+    if (!back.length) return { ok: true, restored: 0, skipped };
+    await setRates(db, orgId, back.map((s) => ({ kind: s.kind, id: s.kind === "person" ? s.userId : s.id, rate: s.hourly_rate ?? null })));
+    await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batchId]);
+    const n = `${back.length} ${back.length === 1 ? "person" : "people"}`;
+    await audit(db, now, orgId, who(user), "people.undo", n, { undid: "rate", summary: `changed the hourly rate back for ${n}`, ...(skipped.length ? { skipped: skipped.length } : {}) });
+    await d.refreshPlans?.(orgId);
+    return { ok: true, restored: back.length, ...(skipped.length ? { skipped } : {}) };
+  }
 
   // One person: profile, plans they made in the company, signed-in devices, recent activity.
   app.get("/api/orgs/:id/people/:userId", async (c) => {
     const x = await consoleFor(c.req.param("id"), c.get("user"));
     if (!x) return c.json(d.notFound, 404);
     const now = clock.now();
-    const person = (await peopleOf(db, x.org.id, now)).find((p) => p.id === c.req.param("userId") && p.kind === "person");
+    const person = (await peopleOf(db, x.org.id, now, { rates: hasPermission(x.p, "finance.wages") })).find((p) => p.id === c.req.param("userId") && p.kind === "person");
     if (!person) return c.json({ error: "That person isn't in this company." }, 404);
     const plans = await db.all<{ id: string; title: string }>(`SELECT p.id, p.title FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE w.org_id = ? AND p.created_by = ? AND p.state != 'archived' ORDER BY p.updated_at DESC LIMIT 50`, [x.org.id, person.id]);
     const sessions = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?`, [person.id, now]))?.n ?? 0);

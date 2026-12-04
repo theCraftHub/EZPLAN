@@ -371,8 +371,10 @@ export type OrgRole = RoleKey;
 export type OnboardingStep = "company" | "domain" | "people" | "rules" | "first" | "live";
 export type RulePreset = "standard" | "strict" | "open";
 export interface OrgRules { preset: RulePreset; outsideInvites: "anyone" | "managers" | "admins"; exports: "everyone" | "admins"; guestDays: number | null }
-export interface OrgInviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[] }
-export interface OrgInviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added?: PermissionKey[]; ok: boolean; problem?: string }
+/** `hourlyRate` from a wage or salary column; `wageText`: such a cell that couldn't be read (the server says why). */
+export interface OrgInviteRequest { email: string; name?: string; role?: OrgRole; department?: string; workspaceId?: string; added?: PermissionKey[]; hourlyRate?: number; wageText?: string }
+/** `problem` on an ok row: a note (a wage left out); the row is still invited. */
+export interface OrgInviteCheck { email: string; name: string | null; role: OrgRole; department: string | null; workspaceId: string | null; added?: PermissionKey[]; hourlyRate?: number | null; ok: boolean; problem?: string }
 export interface Onboarding { step?: OnboardingStep; email?: string; people?: OrgInviteRequest[]; firstPlanId?: string | null; done?: boolean; liveAt?: number }
 export interface OrgDetail {
   id: string; name: string; industry: string | null; role: OrgRole;
@@ -383,6 +385,8 @@ export interface OrgDetail {
   stats: { active: number; invited: number; expired: number; deactivated: number; activeThisWeek: number; admins: number; reclaimable: number; departments: { name: string | null; people: number }[] };
   can: { settings: boolean; seats: boolean; people: boolean; support: boolean; audit: boolean; wages?: boolean; workspaces?: boolean; permissions?: PermissionKey[] };
   customRole?: { id: string; name: string } | null;
+  /** The company's standard hours a week (annual salaries in uploads are converted with it). */
+  hoursPerWeek?: number;
 }
 export interface OrgPerson {
   id: string; kind: "person" | "invite"; name: string; email: string; role: OrgRole;
@@ -391,8 +395,10 @@ export interface OrgPerson {
   status: "active" | "invited" | "expired" | "deactivated";
   department: string | null; workspaces: string[]; source: string;
   joinedAt: number | null; lastActiveAt: number | null; seat: boolean;
+  /** Company hourly rate: only sent to people with wage access. */
+  hourlyRate?: number | null;
 }
-export type BulkAction = "role" | "department" | "workspace" | "deactivate" | "reactivate" | "resend" | "cancel";
+export type BulkAction = "role" | "department" | "workspace" | "deactivate" | "reactivate" | "resend" | "cancel" | "rate";
 export interface BulkResult {
   changes: { id: string; name: string; email: string; from: string; to: string }[];
   skipped: { id: string; name: string; email: string; reason: string }[];

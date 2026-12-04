@@ -293,6 +293,16 @@ export const MIGRATIONS: Migration[] = [
       `CREATE INDEX plan_requests_user ON plan_requests(requested_by, created_at)`,
     ],
   },
+  {
+    id: 28,
+    name: "company wages: an hourly rate per person (and on invites, given on joining) and department default rates",
+    statements: [
+      `ALTER TABLE org_members ADD COLUMN hourly_rate REAL`,
+      `ALTER TABLE org_invites ADD COLUMN hourly_rate REAL`,
+      // One row per department with a default rate; name_key is the lowercased name.
+      `CREATE TABLE org_departments (org_id TEXT NOT NULL REFERENCES organizations(id), name_key TEXT NOT NULL, name TEXT NOT NULL, hourly_rate REAL, updated_by TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (org_id, name_key))`,
+    ],
+  },
 ];
 
 /** Applies any migrations not yet applied. Safe to call on every start-up. */
