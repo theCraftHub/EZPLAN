@@ -1,5 +1,11 @@
 # Money access: budget visibility and company wages
 
+> Dec 4: company roles and permissions are defined in `2026-12-04-permissions-design.md`. Here,
+> "Finance Admin" means anyone holding the permissions named below: `finance.wages` (wages, department
+> rates, per-plan rate overrides), `finance.budgets` (always sees every company budget),
+> `finance.budgetAccess` (manage any company plan's budget list). The Owner holds `finance.budgets`
+> by default (always sees budgets, owner decision Dec 1) but not `finance.wages`.
+
 Date: 2026-12-01. Owner decisions in conversation; calls made for unanswered questions are marked (call).
 
 ## Why
