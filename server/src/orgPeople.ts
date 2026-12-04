@@ -130,7 +130,7 @@ export async function planBulk(db: Db, now: number, orgId: string, actor: User, 
         if (p.role === to) { skip(`Already ${ORG_ROLE_WORD[to]}.`); continue; }
         const cur = perms.get(p.id);
         const cant = p.kind === "invite" || !cur
-          ? assignProblem(actorP, to, p.added.filter(isPermissionKey))
+          ? assignProblem(actorP, to, to === "guest" ? [] : p.added.filter(isPermissionKey))
           : await changeProblem(db, orgId, { ...actorP, userId: actor.id }, { userId: p.id, role: p.role, set: cur.set, workspaces: p.workspaces }, { role: to, custom: null, added: to === "guest" ? [] : cur.added, removed: to === "guest" ? [] : cur.removed });
         if (cant) { skip(cant); continue; }
         if (holds(p).has("own") && owners.length - touched.filter((t) => holds(t).has("own")).length <= 1) { skip("The company needs at least one Owner."); continue; }
@@ -313,7 +313,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
         if (!inv) { skipped.push({ id: `invite:${s.id}`, reason: "That invite is gone." }); continue; }
         problem = actOnProblem(x.p, need0.key, { workspaces: inv.workspace_id ? [inv.workspace_id] : [], set: effectivePermissions({ role: inv.role, added: list(inv.added) }) }, need0.resend ? { resend: true } : undefined)
           // Re-issuing or changing an invite gives what it carries: the same rules as inviting.
-          ?? (action === "role" ? assignProblem(x.p, s.role, list(s.added).filter(isPermissionKey))
+          ?? (action === "role" ? assignProblem(x.p, s.role, list(s.added ?? inv.added).filter(isPermissionKey))
             : action === "cancel" ? assignProblem(x.p, inv.role, list(inv.added).filter(isPermissionKey))
             : action === "workspace" && !withinDepartment(x.p, s.workspace_id ? [s.workspace_id] : []) ? "Outside your department's workspaces." : null);
       }

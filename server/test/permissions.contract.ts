@@ -272,6 +272,35 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect(p.added).toEqual([]);
     });
 
+    it("escalation: a Department admin's offboarding hands over only their department's plans and tasks; orphans are theirs only", async () => {
+      const mine = (await req("POST", "/api/plans", { workspaceId: ws, text: "---\nrakuplan: 1\ntitle: Mo's own\n---\n## P1: Work\n- [ ] T1: Do (1d)" }, MEM)).body.id as string;
+      const yardMade = (await req("POST", "/api/plans", { workspaceId: yard, text: "---\nrakuplan: 1\ntitle: Yard build\n---\n## P1: Work\n- [ ] T1: Dig (1d)" }, OWNER)).body.id as string;
+      await host.sql!(`UPDATE plans SET created_by = 'u-pm' WHERE id = ?`, [yardMade]);
+      const yardTask = (await req("POST", "/api/plans", { workspaceId: yard, text: "---\nrakuplan: 1\ntitle: Yard tasks\n---\n## P1: Work\n- [ ] T1: Fence (1d)\n  owner: Mo Member" }, OWNER)).body.id as string;
+      const dry = await req("POST", `/api/orgs/${org}/offboard/u-pm`, { dryRun: true }, DEPT);
+      expect(dry.body.plans).toEqual([{ id: mine, title: "Mo's own" }]);
+      expect(dry.body.tasks).toEqual([]);
+      expect(dry.body.leftForAdmin.map((p: { title: string; workspace: string }) => [p.title, p.workspace]).sort()).toEqual([["Yard build", "Yard"], ["Yard tasks", "Yard"]]);
+      const done = await req("POST", `/api/orgs/${org}/offboard/u-pm`, { transferTo: "u-pd" }, DEPT);
+      expect(done.status).toBe(200);
+      expect((await get(`/api/plans/${yardMade}`, DEPT)).status).toBe(404); // no access given outside the department
+      expect((await get(`/api/plans/${yardTask}`, DEPT)).status).toBe(404);
+      expect((await get(`/api/plans/${yardTask}`, OWNER)).body.plan.phases[0].tasks[0].owner).toBe("Mo Member");
+      // Orphans: Mo's Yard plan is one; Dee doesn't see it, the Owner does.
+      expect(((await get(`/api/orgs/${org}/orphans`, DEPT)).body.plans as { id: string }[]).map((p) => p.id)).not.toContain(yardMade);
+      expect(((await get(`/api/orgs/${org}/orphans`, OWNER)).body.plans as { id: string }[]).map((p) => p.id)).toContain(yardMade);
+      expect(((await get(`/api/orgs/${org}/orphans`, DEPT)).body.recipients as { id: string }[]).map((p) => p.id)).not.toContain("u-py");
+      expect((await req("POST", `/api/orgs/${org}/people/bulk`, { action: "reactivate", ids: ["u-pm"] }, OWNER)).body.changes).toHaveLength(1);
+    });
+
+    it("changing an invite to Guest clears its extras rather than refusing", async () => {
+      await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "later@perm.test", added: ["data.export"] }] }, OWNER);
+      const id = ((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; email: string }[]).find((p) => p.email === "later@perm.test")!.id;
+      const r = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "role", value: "guest", ids: [id] }, OWNER);
+      expect([r.body.changes.length, r.body.skipped.length]).toEqual([1, 0]);
+      expect(((await get(`/api/orgs/${org}/people`, OWNER)).body.people as { id: string; added: string[] }[]).find((p) => p.id === id)!.added).toEqual([]);
+    });
+
     it("ownership moves only by transfer: the Owner picks an active member; the old Owner becomes Super Admin", async () => {
       expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pa" }, SUPER)).status).toBe(403);
       expect((await req("POST", `/api/orgs/${org}/transfer`, { userId: "u-pg" }, OWNER)).status).toBe(400); // a Guest

@@ -104,8 +104,15 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
       if (cannot) return c.json({ error: cannot }, 403);
     }
     const plans = await orgPlans(db, x.org.id);
-    const owned = plans.filter((p) => p.created_by === targetId);
-    const tasks = await openTasksOf(db, x.org.id, plans, { id: targetId, name: target.name });
+    // A department-limited holder hands over only what's in their department; the rest is left for an Admin.
+    const mine = (planId: string) => withinDepartment(x.p, [plans.find((p) => p.id === planId)!.workspace_id]);
+    const allOwned = plans.filter((p) => p.created_by === targetId);
+    const allTasks = await openTasksOf(db, x.org.id, plans, { id: targetId, name: target.name });
+    const owned = allOwned.filter((p) => mine(p.id));
+    const tasks = allTasks.filter((t) => mine(t.planId));
+    const wsName = new Map((await db.all<{ id: string; name: string }>(`SELECT id, name FROM workspaces WHERE org_id = ?`, [x.org.id])).map((w) => [w.id, w.name]));
+    const leftIds = [...new Set([...allOwned.map((p) => p.id), ...allTasks.map((t) => t.planId)].filter((id) => !mine(id)))];
+    const left = leftIds.map((id) => { const p = plans.find((q) => q.id === id)!; return { id, title: p.title, workspace: wsName.get(p.workspace_id) ?? "" }; });
     const planIds = plans.map((p) => p.id);
     const invites = planIds.length ? Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM invites WHERE created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ? AND plan_id IN (${planIds.map(() => "?").join(",")})`, [targetId, now, ...planIds]))?.n ?? 0) : 0;
     const orgInvites = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM org_invites WHERE org_id = ? AND created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ?`, [x.org.id, targetId, now]))?.n ?? 0);
@@ -118,6 +125,8 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
       plans: owned.map((p) => ({ id: p.id, title: p.title })),
       tasks: tasks.map((t) => ({ planId: t.planId, title: t.title, count: t.taskIds.length })),
       recipients: people.map((p) => ({ id: p.id, name: p.name })),
+      /** Plans and tasks outside the offboarder's department: untouched, for an Admin to hand over. */
+      leftForAdmin: left,
     };
     if (b?.dryRun === true) return c.json({ dryRun: true, ...summary });
 
@@ -167,13 +176,15 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
   app.get("/api/orgs/:id/orphans", async (c) => {
     const x = await consoleFor(c.req.param("id"), c.get("user"));
     if (!x) return c.json(d.notFound, 404);
-    const rows = await db.all<{ id: string; title: string; workspace: string; maker: string | null }>(
-      `SELECT p.id, p.title, w.name AS workspace, u.name AS maker FROM plans p JOIN workspaces w ON w.id = p.workspace_id LEFT JOIN users u ON u.id = p.created_by
+    const rows = await db.all<{ id: string; title: string; workspace: string; workspace_id: string; maker: string | null }>(
+      `SELECT p.id, p.title, w.name AS workspace, p.workspace_id, u.name AS maker FROM plans p JOIN workspaces w ON w.id = p.workspace_id LEFT JOIN users u ON u.id = p.created_by
        WHERE w.org_id = ? AND p.state != 'archived' AND NOT EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = w.org_id AND om.user_id = p.created_by AND om.status = 'active' AND om.role != 'guest')
        ORDER BY lower(p.title)`,
       [x.org.id],
     );
-    return c.json({ plans: rows, recipients: (await recipients(db, x.org.id, "")).map((p) => ({ id: p.id, name: p.name })) });
+    // A department-limited holder sees only their department's orphans and people.
+    const plans = rows.filter((r) => withinDepartment(x.p, [r.workspace_id])).map(({ workspace_id: _w, ...r }) => r);
+    return c.json({ plans, recipients: (await recipients(db, x.org.id, "", x.p)).map((p) => ({ id: p.id, name: p.name })) });
   });
 
   app.post("/api/orgs/:id/plans/:planId/owner", async (c) => {
