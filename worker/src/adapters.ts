@@ -93,6 +93,10 @@ export class DurableRoomHost implements RoomHost {
     await this.stub(planId).fetch("https://room/notify", { method: "POST", body: JSON.stringify({ planId, message }) });
   }
 
+  async kickAll(planId: string): Promise<void> {
+    await this.stub(planId).fetch("https://room/kick-all", { method: "POST", body: JSON.stringify({ planId }) });
+  }
+
   async kick(planId: string, userId: string): Promise<void> {
     await this.stub(planId).fetch("https://room/kick", { method: "POST", body: JSON.stringify({ planId, userId }) });
   }

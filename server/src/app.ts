@@ -34,6 +34,7 @@ import {
   planFor,
   ratesOf,
   touchesMoney,
+  opWithoutMoney,
   wageTotalsOf,
   withCurrentCosts,
 } from "@rakuplan/shared";
@@ -375,10 +376,9 @@ export function createApp(ports: Ports) {
     return (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [planId])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
   }
 
-  /** Ends everyone's live connections to a plan; they reconnect with their access as it is now. */
+  /** Ends everyone's live connections to a plan (one call to its room); they reconnect with their access as it is now. */
   async function reconnectAll(planId: string) {
-    const people = await db.all<{ user_id: string }>(`SELECT m.user_id FROM plans p JOIN members m ON m.workspace_id = p.workspace_id WHERE p.id = ? UNION SELECT user_id FROM plan_members WHERE plan_id = ?`, [planId, planId]);
-    for (const p of people) await rooms.kick(planId, p.user_id);
+    await rooms.kickAll(planId);
   }
 
   async function loadPeople(planId: string): Promise<Record<string, PersonAvailability>> {
@@ -702,8 +702,7 @@ export function createApp(ports: Ports) {
     await recordActivity(db, id, user, { kind: "sharing", summary: `${user.name} ${state === "archived" ? "archived" : "restored"} the plan` }, now);
     const company = await companyOf(db, a.workspace_id);
     if (company) await audit(db, now, company.orgId, { id: user.id, name: user.name }, state === "archived" ? "plan.archived" : "plan.restored", a.title, { planId: id });
-    const people = await db.all<{ user_id: string }>(`SELECT user_id FROM members WHERE workspace_id = ? UNION SELECT user_id FROM plan_members WHERE plan_id = ?`, [a.workspace_id, id]);
-    for (const p of people) await rooms.kick(id, p.user_id);
+    await rooms.kickAll(id);
     return c.json({ state });
   });
 
@@ -796,9 +795,10 @@ export function createApp(ports: Ports) {
     const ops = raw.map(parseOp);
     const bad = ops.findIndex((op) => !op);
     if (bad >= 0) return c.json({ error: `Change ${bad + 1} isn't a valid edit.` }, 400);
-    // Someone without budget access never changes costs: any cost change in the update is left out.
+    // Someone without budget access never changes costs: cost changes in the update are left out, and
+    // tasks it adds are added without a cost.
     const noMoney = ops.some((op) => touchesMoney(op!)) && (await moneyLevel(db, id, user.id, a)) === "none";
-    const kept = noMoney ? ops.filter((op) => !touchesMoney(op!)) : ops;
+    const kept = noMoney ? ops.filter((op) => !(op!.kind === "setField" && op!.field === "cost")).map((op) => opWithoutMoney(op!)) : ops;
     const saved = await saveVersion(id, "Before an update from an AI assistant", user.id);
     const batch = crypto.randomUUID().slice(0, 8);
     let version = (await loadRoom(db, id))?.seq ?? 0;

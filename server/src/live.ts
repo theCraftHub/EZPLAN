@@ -7,8 +7,14 @@
  * Money: each connection knows its person's money level (shared/src/redact.ts), worked out when it
  * opened (a reconnect works it out again; budget access changes end open connections). Every message
  * is sent at the receiver's level: without budget access the welcome plan has no costs, and a cost
- * edit arrives as the same edit with no amount (`value: null`), so everyone's version numbers stay in
+ * edit arrives as the same edit with no amount (no `value`), so everyone's version numbers stay in
  * step; without wages, people's hourly rates are left out.
+ *
+ * Levels change without anyone reconnecting (a grant removed, a department move, a permission or
+ * owner change). Before anything goes out, the room compares the plan's "money epoch" (core.moneyEpoch:
+ * the company's audit log position, the plan's maker and its budget list) with the one it last saw;
+ * when it moved, every connection's level is worked out again and any connection whose level changed
+ * is ended (ACCESS_CHANGED), so it reconnects at its new level. Nothing is sent to it before that.
  */
 import { LIVE_MAX_MESSAGE, messageFor, parseOp, touchesMoney, type Actor, type ClientMessage, type MoneyLevel, type OpEnvelope, type PresencePerson, type ServerMessage } from "@rakuplan/shared";
 import { PlanRoomCore } from "./room";
@@ -50,13 +56,53 @@ export class LiveRoom {
   }
 
   /** A message for everyone in the room (e.g. availability changed). */
-  notify(message: ServerMessage): void {
-    this.broadcast(message);
+  notify(message: ServerMessage): Promise<void> {
+    return this.serial(async () => {
+      await this.fresh();
+      this.broadcast(message);
+    });
   }
 
   /** Ends a person's connections here; they reconnect with their new role, or are refused. */
   kick(userId: string): void {
     for (const p of this.peers()) if (p.actor.userId === userId) p.close?.(ACCESS_CHANGED, "Access changed");
+  }
+
+  /** Ends every connection here (one call however many people: e.g. the budget list changed). */
+  kickAll(): void {
+    for (const p of this.peers()) this.end(p);
+  }
+
+  private end(p: Peer) {
+    p.money = "none"; // nothing more with money, even before the host drops it
+    try {
+      p.close?.(ACCESS_CHANGED, "Access changed");
+    } catch {
+      // already closed
+    }
+  }
+
+  private epoch: string | null = null;
+
+  /** Ends connections whose money level changed since the room last looked (see the note at the top). */
+  private async fresh(): Promise<Map<string, MoneyLevel> | null> {
+    const peers = this.peers();
+    if (!peers.length) return null;
+    const now = await this.core.moneyEpoch();
+    if (now === this.epoch) return null;
+    const levels = new Map<string, MoneyLevel>();
+    for (const p of peers) {
+      const id = p.actor.userId;
+      if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
+      if (levels.get(id) !== (p.money ?? "none")) this.end(p);
+    }
+    this.epoch = now;
+    return levels;
+  }
+
+  /** This connection's level now (the host may hand us a copy of the connection, so ask by person). */
+  private async levelOf(peer: Peer): Promise<MoneyLevel> {
+    return (await this.fresh())?.get(peer.actor.userId) ?? peer.money ?? "none";
   }
 
   private broadcast(message: ServerMessage, except?: Peer) {
@@ -89,7 +135,10 @@ export class LiveRoom {
   applyFromApi(envelope: OpEnvelope, actor: Actor): Promise<ApplyResult> {
     return this.serial(async () => {
       const result = await this.core.apply(envelope, actor);
-      if (result.status === "applied") this.broadcast({ t: "applied", applied: result.applied, version: result.version });
+      if (result.status === "applied") {
+        await this.fresh();
+        this.broadcast({ t: "applied", applied: result.applied, version: result.version });
+      }
       return result;
     });
   }
@@ -111,10 +160,11 @@ export class LiveRoom {
     }
     return this.serial(async () => {
       if (msg.t === "hello") {
+        const level = await this.levelOf(peer);
         const since = typeof msg.since === "number" ? msg.since : undefined;
         const c = await this.core.catchUp(since);
         if (!c) return reply({ t: "error", error: "This plan no longer exists." });
-        return reply(messageFor({ t: "welcome", ...c }, peer.money ?? "none"));
+        return reply(messageFor({ t: "welcome", ...c }, level));
       }
       if (msg.t === "edit") {
         const opId = typeof msg.opId === "string" ? msg.opId : "";
@@ -123,12 +173,13 @@ export class LiveRoom {
         if (op?.kind === "approve" ? peer.role === "viewer" : !canEdit(peer.role)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "You can view this plan but not change it." });
         const okId = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 64;
         if (!op || !okId(msg.opId) || !okId(msg.clientId)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "This edit isn't valid." });
-        if (touchesMoney(op) && (peer.money ?? "none") === "none") return reply({ t: "ack", opId, status: "rejected", version: -1, error: NO_MONEY_WRITE });
+        if (touchesMoney(op) && (await this.levelOf(peer)) === "none") return reply({ t: "ack", opId, status: "rejected", version: -1, error: NO_MONEY_WRITE });
         // "Done by" comes from the connection's signed-in person, never the message.
         const result = await this.core.apply({ opId: msg.opId, clientId: msg.clientId, op }, peer.actor);
         if (result.status === "missing") return reply({ t: "error", error: "This plan no longer exists." });
         if (result.status === "denied") return reply({ t: "ack", opId, status: "rejected", version: -1, error: result.error });
         reply({ t: "ack", opId, status: result.status, version: result.version });
+        if (result.status === "applied") await this.fresh();
         if (result.status === "applied") this.broadcast({ t: "applied", applied: result.applied, version: result.version });
         return;
       }

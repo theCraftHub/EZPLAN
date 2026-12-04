@@ -98,3 +98,25 @@ export function onlyKnownNumbers(text: ReportText, facts: StatusFacts): boolean 
   for (const n of numbersIn([text.headline, ...text.sections.flatMap((s) => [s.title, s.text])].join(" "))) if (!known.has(n)) return false;
   return true;
 }
+
+const CURRENCY_AMOUNT = /[$€£¥₹]\s?\d|\d\s?(?:USD|EUR|GBP|SEK|NOK|DKK|CHF|JPY|CAD|AUD|NZD|INR)\b/i;
+
+/**
+ * True when wording puts money outside the Budget section (headline or another section): a currency
+ * amount, or a number equal to one of the budget figures. Status updates are read by everyone on the
+ * plan and only the Budget section is hidden from people without budget access, so such wording is
+ * replaced by the plain version.
+ */
+export function moneyOutsideBudget(text: ReportText, facts: StatusFacts): boolean {
+  const outside = [text.headline, ...text.sections.filter((s) => s.title.trim().toLowerCase() !== "budget").flatMap((s) => [s.title, s.text])].join(" ");
+  if (CURRENCY_AMOUNT.test(outside)) return true;
+  const b = facts.budget;
+  if (!b) return false;
+  if (b.currency && new RegExp(`\\b${b.currency.replace(/[^A-Za-z]/g, "")}\\b`).test(outside) && /\d/.test(outside)) return true;
+  const figures = new Set([b.planned, b.actual, b.forecast, b.overBy].filter((n) => n > 0).map((n) => Math.round(n * 100)));
+  for (const raw of outside.match(/\d[\d,]*(?:\.\d+)?/g) ?? []) {
+    const n = Number(raw.replace(/,/g, ""));
+    if (Number.isFinite(n) && figures.has(Math.round(n * 100))) return true;
+  }
+  return false;
+}

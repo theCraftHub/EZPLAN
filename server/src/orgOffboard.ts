@@ -147,6 +147,8 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
       const owner = ownerFor(p.id);
       await db.run(`UPDATE plans SET created_by = ? WHERE id = ?`, [owner.id, p.id]);
       await ensureAccess(db, p, owner.id, user.id, now);
+      // The maker sees the budget: open connections reconnect with the new owner's (and everyone's) access.
+      await rooms.kickAll(p.id);
       tally(owner.id, "plans", 1);
     }
     // 3. Their open tasks carry the new person's name (as live edits, so open screens update).
@@ -201,6 +203,8 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const now = clock.now();
     await db.run(`UPDATE plans SET created_by = ? WHERE id = ?`, [owner.id, plan.id]);
     await ensureAccess(db, plan, owner.id, user.id, now);
+    // The maker sees the budget: the former owner's open connections must stop getting money now.
+    await rooms.kickAll(plan.id);
     await notify(db, now, { userId: owner.id, planId: plan.id, kind: "assigned", text: `You now own ${plan.title}`, link: `/p/${plan.id}` }, user.id);
     await audit(db, now, x.org.id, { id: user.id, name: user.name }, "plan.owner_changed", plan.title, { to: owner.email });
     return c.json({ ok: true });

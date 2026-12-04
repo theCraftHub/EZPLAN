@@ -29,20 +29,32 @@ type LevelOf = (planId: string) => Promise<MoneyLevel>;
 
 /**
  * The master's parts and people as one person may see them: each part's plan at their money level
- * for that plan (none for a plan they can't open), and people's hourly rates only when they see
- * wages on every part (the merged list doesn't say which plan a rate came from).
+ * for that plan (none for a plan they can't open). People's hourly rates only when they see wages on
+ * every part (the merged list doesn't say which plan a rate came from); otherwise each part they see
+ * the budget of (budget or wages) carries its wage-based cost as totals, worked out with that plan's
+ * own people and time, so its totals stay whole without any rate.
  */
-async function partsFor(m: NonNullable<Awaited<ReturnType<typeof loadMaster>>>, levelOf: LevelOf, canOpen: (planId: string) => Promise<boolean>) {
+async function partsFor(db: Db, m: NonNullable<Awaited<ReturnType<typeof loadMaster>>>, levelOf: LevelOf, canOpen: (planId: string) => Promise<boolean>) {
   const levels: MoneyLevel[] = [];
+  const ids: string[] = [];
   for (const p of m.parts) {
-    const id = p.key === MASTER_KEY ? m.master.id : m.subs.find((s) => s.plan_key === p.key)?.id;
+    const id = p.key === MASTER_KEY ? m.master.id : m.subs.find((s) => s.plan_key === p.key)?.id ?? "";
+    ids.push(id);
     levels.push(id && (await canOpen(id)) ? await levelOf(id) : "none");
   }
-  return {
-    levels,
-    parts: m.parts.map((p, i) => ({ ...p, plan: planFor(p.plan, levels[i]!) })),
-    people: levels.every((l) => l === "wages") ? m.people : peopleWithoutRates(m.people),
-  };
+  const allWages = levels.every((l) => l === "wages");
+  const ww = await db.first<{ work_week: string }>(`SELECT work_week FROM workspaces WHERE id = ?`, [m.master.workspace_id]);
+  const workWeek = JSON.parse(ww?.work_week || "{}") as Partial<WorkWeek>;
+  const parts: (MasterPart & { wageTotals?: WageTotals })[] = [];
+  for (const [i, p] of m.parts.entries()) {
+    let wageTotals: WageTotals | null = null;
+    if (!allWages && levels[i] !== "none") {
+      const time = (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [ids[i]!])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
+      wageTotals = wageTotalsOf(p.plan, { rates: ratesOf(await peopleOf(db, ids[i]!)), time, workWeek });
+    }
+    parts.push({ ...p, plan: planFor(p.plan, levels[i]!), ...(wageTotals ? { wageTotals } : {}) });
+  }
+  return { levels, ids, parts, people: allWages ? m.people : peopleWithoutRates(m.people) };
 }
 
 const planRow = (db: Db, id: string) => db.first<PlanRow>(`SELECT id, title, workspace_id, master_id, plan_key, kind, lead_dept, needs_depts FROM plans WHERE id = ?`, [id]);
@@ -87,13 +99,13 @@ export async function masterContext(db: Db, planId: string, userId: string, acce
   const canOpen = async (id: string) => !!(await access(id, userId));
   if (row.kind === "master") {
     const m = await loadMaster(db, row.id);
-    const seen = m ? await partsFor(m, levelOf, canOpen) : null;
+    const seen = m ? await partsFor(db, m, levelOf, canOpen) : null;
     return { id: row.id, isMaster: true, key: MASTER_KEY, title: row.title, plans: m ? m.subs.length : 0, canOpenMaster: true, view: seen ? { parts: seen.parts, people: seen.people } : null };
   }
   if (!row.master_id) return null;
   const m = await loadMaster(db, row.master_id);
   if (!m) return null;
-  const seen = await partsFor(m, levelOf, canOpen);
+  const seen = await partsFor(db, m, levelOf, canOpen);
   const view = maskedMaster(seen.parts, row.plan_key!, seen.people);
   return { id: m.master.id, isMaster: false, key: row.plan_key!, title: m.master.title, plans: m.subs.length, canOpenMaster: !!(await access(m.master.id, userId)), lead: row.lead_dept, needs: JSON.parse(row.needs_depts) as string[], view };
 }
@@ -226,14 +238,8 @@ export function registerMasterRoutes(app: Hono<{ Variables: { user: User } }>, d
     if (!m || m === "readonly") return c.json(d.notFound, 404);
     const data = await loadMaster(db, m.row.id);
     if (!data) return c.json(d.notFound, 404);
-    const seen = await partsFor(data, (id) => d.moneyLevel(id, user.id), async (id) => !!(await d.access(id, user.id)));
+    const seen = await partsFor(db, data, (id) => d.moneyLevel(id, user.id), async (id) => !!(await d.access(id, user.id)));
     const workWeek = await d.workWeekOf(m.row.workspace_id);
-    // Budget viewers without wages: each plan's wage-based cost as a total (the rates aren't sent).
-    const wageTotals = async (i: number, planId: string): Promise<WageTotals | null> => {
-      if (seen.levels[i] !== "budget") return null;
-      const time = (await db.all<{ task_id: string; minutes: number }>(`SELECT task_id, minutes FROM time_logs WHERE plan_id = ?`, [planId])).map((r) => ({ taskId: r.task_id, minutes: Number(r.minutes) }));
-      return wageTotalsOf(data.parts[i]!.plan, { rates: ratesOf(data.people), time, workWeek });
-    };
     const depts = await db.all<{ name: string; contact: string | null; role: string | null }>(`SELECT name, contact, role FROM master_departments WHERE master_id = ? ORDER BY name`, [m.row.id]);
     return c.json({
       id: m.row.id,
@@ -242,11 +248,10 @@ export function registerMasterRoutes(app: Hono<{ Variables: { user: User } }>, d
       today: clock.today(),
       workWeek,
       people: seen.people,
-      parts: await Promise.all(seen.parts.map(async (p, i) => {
+      parts: seen.parts.map((p) => {
         const row = p.key === MASTER_KEY ? data.master : data.subs.find((s) => s.plan_key === p.key)!;
-        const wages = await wageTotals(i, row.id);
-        return { key: p.key, planId: row.id, title: p.title, plan: p.plan, lead: row.lead_dept, needs: JSON.parse(row.needs_depts) as string[], ...(wages ? { wageTotals: wages } : {}) };
-      })),
+        return { key: p.key, planId: row.id, title: p.title, plan: p.plan, lead: row.lead_dept, needs: JSON.parse(row.needs_depts) as string[], ...(p.wageTotals ? { wageTotals: p.wageTotals } : {}) };
+      }),
       departments: depts,
     });
   });

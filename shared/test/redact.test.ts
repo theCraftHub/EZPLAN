@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allTasks, budgetOf, messageFor, opWithoutMoney, parsePlan, peopleWithoutRates, sectionsWithoutBudget, touchesMoney, wageTotalsOf, withoutMoney, type Applied, type Plan } from "../src";
+import { allTasks, budgetOf, messageFor, moneyOutsideBudget, type StatusFacts, opWithoutMoney, parsePlan, peopleWithoutRates, sectionsWithoutBudget, touchesMoney, wageTotalsOf, withoutMoney, type Applied, type Plan } from "../src";
 
 const FILE = `---\nrakuplan: 1\ntitle: Kitchen\ncurrency: USD\n---\n## P1: Build\n- [x] T1: Cabinets (2d) @Jo cost: 987654/1350\n- [ ] T2: Paint (1d) @Ana\n## P2: Finish\n- [ ] T3: Clean (1d) @Ana cost: /80`;
 const plan = () => parsePlan(FILE).plan as Plan;
@@ -26,7 +26,8 @@ describe("money redaction", () => {
   it("cost edits reach people without access without the amount; other edits unchanged", () => {
     const cost = { kind: "setField" as const, taskId: "T1", field: "cost" as const, value: { planned: 987654 } };
     expect(touchesMoney(cost)).toBe(true);
-    expect(opWithoutMoney(cost)).toEqual({ ...cost, value: null });
+    expect(opWithoutMoney(cost)).toEqual({ kind: "setField", taskId: "T1", field: "cost" });
+    expect("value" in opWithoutMoney(cost)).toBe(false);
     const add = { kind: "addTask" as const, phaseId: "P1", task: { ...allTasks(plan())[0]!, id: "T9" } };
     expect(touchesMoney(add)).toBe(true);
     expect(JSON.stringify(opWithoutMoney(add))).not.toContain("987654");
@@ -61,5 +62,16 @@ describe("money redaction", () => {
 
   it("drops the Budget section of a report", () => {
     expect(sectionsWithoutBudget([{ title: "Done", text: "x" }, { title: "Budget", text: "$987,654" }])).toEqual([{ title: "Done", text: "x" }]);
+  });
+
+  it("finds money outside a report's Budget section", () => {
+    const facts = { budget: { currency: "USD", planned: 1200, actual: 950, forecast: 1300, overBy: 100 } } as StatusFacts;
+    const r = (headline: string, ...sections: [string, string][]) => ({ headline, sections: sections.map(([title, text]) => ({ title, text })) });
+    expect(moneyOutsideBudget(r("A steady week: 40% done."), facts)).toBe(false);
+    expect(moneyOutsideBudget(r("Fine.", ["Budget", "$950 spent of $1,200."]), facts)).toBe(false);
+    expect(moneyOutsideBudget(r("Spent 950 so far."), facts)).toBe(true);
+    expect(moneyOutsideBudget(r("Fine.", ["Done", "Paid 1,200 to the tiler."]), facts)).toBe(true);
+    expect(moneyOutsideBudget(r("Saved $5 on paint."), { } as StatusFacts)).toBe(true);
+    expect(moneyOutsideBudget(r("Over by 100 USD."), facts)).toBe(true);
   });
 });

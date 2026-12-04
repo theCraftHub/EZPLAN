@@ -165,7 +165,11 @@ export class MemoryRoomHost implements RoomHost {
   }
 
   async notify(planId: string, message: ServerMessage): Promise<void> {
-    this.rooms.get(planId)?.live.notify(message);
+    await this.rooms.get(planId)?.live.notify(message);
+  }
+
+  async kickAll(planId: string): Promise<void> {
+    this.rooms.get(planId)?.live.kickAll();
   }
 
   async kick(planId: string, userId: string): Promise<void> {

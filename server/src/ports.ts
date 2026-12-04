@@ -49,6 +49,8 @@ export interface RoomHost {
   notify(planId: string, message: ServerMessage): Promise<void>;
   /** Ends one person's live connections to the plan (their access changed). */
   kick(planId: string, userId: string): Promise<void>;
+  /** Ends every live connection to the plan, in one call however many there are (they reconnect with their access as it is now). */
+  kickAll(planId: string): Promise<void>;
 }
 
 export interface Clock {

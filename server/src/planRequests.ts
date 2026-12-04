@@ -6,6 +6,7 @@
  * reason. The requester is told either way. Decisions are audited (titles and names only).
  */
 import type { Hono } from "hono";
+import { withoutMoney, type Plan } from "@rakuplan/shared";
 import type { Clock, Db, User } from "./ports";
 import { audit, orgOf } from "./orgs";
 import { everyonesPermissions, hasPermission, permissionsOf, type Perms } from "./permissions";
@@ -123,7 +124,12 @@ export function registerPlanRequestRoutes<C extends Checked>(app: Hono<{ Variabl
     const [requester, ws] = [await userOf(v.r.requested_by), await workspaceOf(v.r.workspace_id)];
     if (!requester || !ws) return c.json(notFound, 404);
     const checked = await d.check(requester, ws, v.r.text);
-    return "error" in checked ? c.json(checked.error, 422) : c.json(d.previewOf(checked));
+    if ("error" in checked) return c.json(checked.error, 422);
+    const preview = d.previewOf(checked) as { plan: Plan };
+    // Costs typed into a request: its requester and `finance.budgets` holders see them; other approvers
+    // get the plan without money (the costs are kept and saved if it's approved). Requests carry no rates.
+    const seesMoney = v.r.requested_by === c.get("user").id || hasPermission(v.p, "finance.budgets");
+    return c.json(seesMoney ? preview : { ...preview, plan: withoutMoney(preview.plan) });
   });
 
   app.post("/api/plan-requests/:rid", async (c) => {

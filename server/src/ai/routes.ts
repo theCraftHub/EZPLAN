@@ -10,6 +10,7 @@ import {
   exportPlan,
   filterReview,
   levelPlan,
+  moneyOutsideBudget,
   onlyKnownNumbers,
   progressOf,
   statusFacts,
@@ -272,9 +273,10 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
       return c.json({ facts, text: template, source: "template", note: `${result.message} Here's the plain version.` });
     }
     // The AI may only reword: any number not in the facts means the plain version is used.
-    const faithful = onlyKnownNumbers(result.value, facts);
+    // ...and money stays in the Budget section (the only part hidden from people without budget access).
+    const faithful = onlyKnownNumbers(result.value, facts) && !moneyOutsideBudget(result.value, facts);
     for (const r of attempts) await svc.log(user, a.workspace_id, id, "report", r, r.ok && !faithful ? "rejected" : undefined);
-    if (!faithful) return c.json({ facts, text: template, source: "template", note: "The AI wording added numbers that aren't in the plan, so the plain version is shown." });
+    if (!faithful) return c.json({ facts, text: template, source: "template", note: onlyKnownNumbers(result.value, facts) ? "The AI wording put money outside the Budget section, so the plain version is shown." : "The AI wording added numbers that aren't in the plan, so the plain version is shown." });
     return c.json({ facts, text: result.value, source: "ai", usage: await svc.usage(a.workspace_id, user.id) });
   });
 

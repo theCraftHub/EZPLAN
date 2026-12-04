@@ -58,11 +58,11 @@ export function touchesMoney(op: Op): boolean {
 
 /**
  * An edit as someone without budget access receives it. A cost edit still arrives (so everyone's
- * version numbers stay in step) but carries no amount: `value: null`, which on their copy (that never
- * had the cost) changes nothing they can see.
+ * version numbers stay in step) but carries no amount: no `value` at all, which on their copy (that
+ * never had the cost) leaves the task without one, as it was.
  */
 export function opWithoutMoney(op: Op): Op {
-  if (op.kind === "setField" && op.field === "cost") return { ...op, value: null };
+  if (op.kind === "setField" && op.field === "cost") return { kind: op.kind, taskId: op.taskId, field: op.field } as Op;
   if (op.kind === "addTask" && "cost" in op.task) return { ...op, task: taskWithoutCost(op.task) };
   if (op.kind === "replacePlan") return { ...op, plan: withoutMoney(op.plan) };
   return op;

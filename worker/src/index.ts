@@ -107,7 +107,12 @@ export class PlanRoom implements DurableObject {
     }
     if (path === "/notify") {
       const { planId, message } = (await request.json()) as { planId: string; message: ServerMessage };
-      this.room(planId).notify(message);
+      await this.room(planId).notify(message);
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/kick-all") {
+      const { planId } = (await request.json()) as { planId: string };
+      this.room(planId).kickAll();
       return new Response(null, { status: 204 });
     }
     if (path === "/kick") {

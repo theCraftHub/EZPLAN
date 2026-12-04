@@ -22,6 +22,7 @@ const ADMIN = "u-ra|Ada Admin|ada@redact.test"; // company Admin: manages the wo
 const BUD = "u-rb|Bo Budget|bo@outside.test"; // plan editor, granted the budget, no wages
 const VIEW = "u-rv|Vi Viewer|vi@outside.test"; // plan viewer, no budget
 const EDIT = "u-re|Ed Editor|ed@outside.test"; // plan editor, no budget
+const MEM = "u-rm|Mia Member|mia@redact.test"; // company Member in Field Ops (budget through her department, later)
 
 const COST = /987,?654/;
 const RATE = /123,?457/;
@@ -81,6 +82,10 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       await add("activity", get(`/api/plans/${plan}/activity`, user));
       await add("trash", get(`/api/plans/${plan}/trash`, user));
       await add("ai", get(`/api/plans/${plan}/ai`, user));
+      await add("calendar", get(`/api/plans/${plan}/calendar.ics`, user));
+      await add("notifications", get(`/api/notifications`, user));
+      const feed = (await req("POST", "/api/me/calendar-feed", {}, user)).body.url as string | undefined;
+      if (feed) await add("calendar feed", get(new URL(feed).pathname));
       return out;
     };
     const expectNone = (texts: { path: string; text: string }[]) => {
@@ -92,8 +97,8 @@ export function redactionContract(hostName: string, factory: HostFactory) {
     beforeAll(async () => {
       host = await factory.start({ testAuth: true, testAi: true });
       ({ id: org, workspaceId: ws } = (await req("POST", "/api/orgs", { name: "Redact Co", people: 10 }, OWNER)).body as { id: string; workspaceId: string });
-      const sent = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "finn@redact.test", role: "finance_admin" }, { email: "ada@redact.test", role: "admin" }] }, OWNER);
-      for (const [i, inv] of (sent.body.invited as { link: string }[]).entries()) expect((await req("POST", `/api/join/${inv.link.split("/join/")[1]}/accept`, {}, [FIN, ADMIN][i]!)).status).toBe(200);
+      const sent = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "finn@redact.test", role: "finance_admin" }, { email: "ada@redact.test", role: "admin" }, { email: "mia@redact.test", role: "member", department: "Field Ops" }] }, OWNER);
+      for (const [i, inv] of (sent.body.invited as { link: string }[]).entries()) expect((await req("POST", `/api/join/${inv.link.split("/join/")[1]}/accept`, {}, [FIN, ADMIN, MEM][i]!)).status).toBe(200);
       // The Owner gives herself wages (she may grant anything).
       expect((await req("PUT", `/api/orgs/${org}/people/u-ro/permissions`, { added: ["finance.wages"] }, OWNER)).status).toBe(200);
       plan = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN }, OWNER)).body.id;
@@ -150,7 +155,10 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       expect(JSON.stringify(detail.plan)).toMatch(COST);
       expect(detail.wageTotals).toEqual({ planned: 2962968, actual: 246914, forecast: 2962968, byPhase: { P1: { planned: 2962968, actual: 246914 } } });
       // Only those totals: no wage-based amount anywhere else in the answer.
-      expect(JSON.stringify({ ...detail, wageTotals: null })).not.toMatch(WAGE_PLANNED);
+      expect(JSON.stringify({ ...detail, wageTotals: null, master: null })).not.toMatch(WAGE_PLANNED);
+      // The master view (for live dates) carries the same totals on this plan's own part.
+      expect(JSON.stringify(detail.master.view.people)).not.toMatch(RATE);
+      expect((detail.master.view.parts as { wageTotals?: unknown }[]).filter((p) => p.wageTotals)).toEqual([expect.objectContaining({ wageTotals: detail.wageTotals })]);
       expect(detail.people.Rita).toEqual({ hoursPerWeek: 40 });
       expect((await req("POST", `/api/plans/${plan}/report`, {}, BUD)).body.facts.budget).toMatchObject({ planned: 987654 + 2962968 });
     });
@@ -191,7 +199,7 @@ export function redactionContract(hostName: string, factory: HostFactory) {
         const a = await c.next<Extract<ServerMessage, { t: "applied" }>>((m) => m.t === "applied" && m.version === before + 1);
         expect(a.applied.effective).toMatchObject({ kind: "setField", taskId: "T1", field: "cost" });
         expect([u, COST.test(JSON.stringify(a))]).toEqual([u, level !== "none"]);
-        if (level === "none") expect((a.applied.effective as { value: unknown }).value).toBeNull();
+        if (level === "none") expect("value" in a.applied.effective).toBe(false);
         const added = await c.next<Extract<ServerMessage, { t: "applied" }>>((m) => m.t === "applied" && m.version === before + 2);
         expect([u, COST.test(JSON.stringify(added))]).toEqual([u, level !== "none"]);
       }
@@ -258,10 +266,15 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       expect(tasks.find((t) => t.id === "T3")!.cost).toEqual({ planned: 300 });
 
       // "Update with my AI": the changes apply; a cost change in them is left out.
-      const up = await req("POST", `/api/plans/${plan}/update`, { ops: [{ kind: "setField", taskId: "T1", field: "title", value: "Buy panels soon" }, { kind: "setField", taskId: "T1", field: "cost", value: null }] }, EDIT);
+      // A task it adds is added, without the cost.
+      const newTask = { id: "T7", title: "Seal joints", status: "todo", milestone: false, depends: [], notes: [], tags: [], subtasks: [], extra: {}, cost: { planned: 77 } };
+      const up = await req("POST", `/api/plans/${plan}/update`, { ops: [{ kind: "setField", taskId: "T1", field: "title", value: "Buy panels soon" }, { kind: "setField", taskId: "T1", field: "cost", value: null }, { kind: "addTask", phaseId: "P1", task: newTask }] }, EDIT);
       expect(up.status).toBe(200);
-      expect(up.body).toMatchObject({ applied: 1, skipped: 1 });
+      expect(up.body).toMatchObject({ applied: 2, skipped: 1 });
       expect(await t1()).toMatchObject({ title: "Buy panels soon", cost: { planned: 987654, actual: 4242 } });
+      const t7 = ((await get(`/api/plans/${plan}`, OWNER)).body.plan.phases[0].tasks as { id: string; cost?: unknown }[]).find((t) => t.id === "T7")!;
+      expect(t7).toBeTruthy();
+      expect(t7.cost).toBeUndefined();
       // And still nothing for them anywhere afterwards (History now holds more versions).
       expectNone(await everything(EDIT));
     });
@@ -281,12 +294,100 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       const c = await connect(BUD);
       c.send({ t: "hello" });
       expect(JSON.stringify(await c.next((m) => m.t === "welcome"))).toMatch(COST);
+      // A large workspace: ending everyone's connections is one call to the room, not one per member.
+      await host.sql!(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100) INSERT INTO users (id, name, email, created_at) SELECT 'u-many-' || i, 'Many ' || i, 'many' || i || '@redact.test', 0 FROM n`);
+      await host.sql!(`INSERT INTO members (workspace_id, user_id, role) SELECT ?, id, 'viewer' FROM users WHERE id LIKE 'u-many-%'`, [ws]);
       expect((await req("PUT", `/api/plans/${plan}/budget-access`, { grants: { users: [], departments: [] } }, OWNER)).status).toBe(200);
       expect(await c.closedBy).toBe(4003);
       const again = await connect(BUD);
       again.send({ t: "hello" });
       expect(JSON.stringify(await again.next((m) => m.t === "welcome"))).not.toMatch(COST);
       expectNone(await everything(BUD));
+    });
+
+    it("trash: a deleted task's cost isn't shown", async () => {
+      expect((await op({ kind: "addTask", phaseId: "P2", task: { id: "T6", title: "Skip", status: "todo", milestone: false, depends: [], notes: [], tags: [], subtasks: [], extra: {}, cost: { planned: 987654 } } }, OWNER)).status).toBe(200);
+      expect((await op({ kind: "deleteTask", taskId: "T6" }, OWNER)).status).toBe(200);
+      const trash = await get(`/api/plans/${plan}/trash`, EDIT);
+      expect(trash.body.items.map((i: { taskId: string }) => i.taskId)).toContain("T6");
+      expectNone([{ path: "trash", text: trash.text }]);
+    });
+
+    it("a department grant: budget level in the master (part totals, no rate); moving department ends live money", async () => {
+      expect((await req("PUT", `/api/plans/${plan}/budget-access`, { grants: { users: [], departments: ["Field Ops"] } }, OWNER)).status).toBe(200);
+      expect((await get(`/api/plans/${plan}`, MEM)).body.canSeeBudget).toBe(true);
+      const m = await get(`/api/masters/${master}`, MEM);
+      expect(m.status).toBe(200);
+      expect(m.text).not.toMatch(RATE);
+      const part = (m.body.parts as { planId: string; plan: unknown; wageTotals?: { planned: number } }[]).find((p) => p.planId === plan)!;
+      expect(JSON.stringify(part.plan)).toMatch(COST);
+      expect(part.wageTotals?.planned).toBe(2962968);
+      // The plan page's master view carries the same totals for its own part.
+      const view = (await get(`/api/plans/${plan}`, MEM)).body.master.view as { parts: { key: string; wageTotals?: { planned: number } }[] };
+      expect(view.parts.some((p) => p.wageTotals?.planned === 2962968)).toBe(true);
+      // Finance (wages on every part) gets the rates and no totals.
+      const f = await get(`/api/masters/${master}`, FIN);
+      expect(f.text).toMatch(RATE);
+      expect((f.body.parts as { wageTotals?: unknown }[]).every((p) => !p.wageTotals)).toBe(true);
+
+      const c = await connect(MEM);
+      c.send({ t: "hello" });
+      expect(JSON.stringify(await c.next((x) => x.t === "welcome"))).toMatch(COST);
+      expect((await req("POST", `/api/orgs/${org}/people/bulk`, { action: "department", ids: ["u-rm"], value: "Office" }, OWNER)).status).toBe(200);
+      // The next edit in the room: her connection ends instead of getting it.
+      expect((await op({ kind: "setField", taskId: "T1", field: "cost", value: { planned: 987654, actual: 5151 } }, OWNER)).status).toBe(200);
+      expect(await c.closedBy).toBe(4003);
+      expect(c.received.some((x) => x.t === "applied" && JSON.stringify(x).includes("5151"))).toBe(false);
+      const again = await connect(MEM);
+      again.send({ t: "hello" });
+      expect(JSON.stringify(await again.next((x) => x.t === "welcome"))).not.toMatch(COST);
+    });
+
+    it("changing a plan's owner ends the former owner's live money", async () => {
+      const own = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Admin depot") }, ADMIN)).body.id as string;
+      const c = await host.live!(`/api/plans/${own}/live`, { user: ADMIN, origin: PUBLIC_URL });
+      if (!isClient(c)) throw new Error("refused");
+      sockets.push(c);
+      c.send({ t: "hello" });
+      expect(JSON.stringify(await c.next((x) => x.t === "welcome"))).toMatch(COST);
+      expect((await req("POST", `/api/orgs/${org}/plans/${own}/owner`, { userId: "u-ro" }, OWNER)).status).toBe(200);
+      expect(await c.closedBy).toBe(4003);
+      expect((await get(`/api/plans/${own}`, ADMIN)).body.canSeeBudget).toBe(false);
+      expect((await op({ kind: "setField", taskId: "T1", field: "cost", value: { planned: 1 } }, ADMIN, own)).status).toBe(403);
+    });
+
+    it("a company import by someone without wages keeps no hourly rates", async () => {
+      const made = await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Rates import"), people: { Rita: { hoursPerWeek: 40, rate: 50 } } }, ADMIN);
+      expect(made.status).toBe(201);
+      const rows = await host.sql!(`SELECT availability FROM plan_people WHERE plan_id = ?`, [made.body.id]);
+      expect(rows.map((r) => JSON.parse(r.availability))).toEqual([{ hoursPerWeek: 40 }]);
+      const byOwner = await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Rates import 2"), people: { Rita: { hoursPerWeek: 40, rate: 50 } } }, OWNER);
+      expect((await host.sql!(`SELECT availability FROM plan_people WHERE plan_id = ?`, [byOwner.body.id])).map((r) => JSON.parse(r.availability))).toEqual([{ hoursPerWeek: 40, rate: 50 }]);
+    });
+
+    it("plan requests: approvers see costs only with finance.budgets; the request keeps them", async () => {
+      const asked = await req("POST", `/api/workspaces/${ws}/plan-requests`, { text: PLAN.replace("Sentinel fit-out", "Requested depot") }, MEM);
+      expect(asked.status).toBe(201);
+      const rid = asked.body.id as string;
+      const admin = await get(`/api/plan-requests/${rid}/preview`, ADMIN);
+      expect(admin.status).toBe(200);
+      expectNone([{ path: "preview", text: admin.text }, { path: "request", text: (await get(`/api/plan-requests/${rid}`, ADMIN)).text }, { path: "requests", text: (await get(`/api/orgs/${org}/plan-requests`, ADMIN)).text }]);
+      expect((await get(`/api/plan-requests/${rid}/preview`, OWNER)).text).toMatch(COST);
+      expect((await get(`/api/plan-requests/${rid}/preview`, MEM)).text).toMatch(COST); // the requester's own text
+      const ok = await req("POST", `/api/plan-requests/${rid}`, { decision: "approve" }, ADMIN);
+      expect(ok.status).toBe(200);
+      expect((await get(`/api/plans/${ok.body.planId}`, OWNER)).text).toMatch(COST);
+    });
+
+    it("AI report wording with money outside the Budget section falls back to the plain version", async () => {
+      const id = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend [spend]").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
+      const r = await req("POST", `/api/plans/${id}/report`, { ai: true }, OWNER);
+      expect(r.status).toBe(200);
+      expect(r.body.source).toBe("template");
+      expect(r.body.note).toMatch(/Budget section/);
+      // Without the marker the AI wording is used.
+      const plain = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Spend calmly").replace("cost: 987654", "cost: 900/350") }, OWNER)).body.id as string;
+      expect((await req("POST", `/api/plans/${plain}/report`, { ai: true }, OWNER)).body.source).toBe("ai");
     });
   });
 }

@@ -3,7 +3,7 @@
  * run the AI features without the network. Markers in the plan steer it:
  *   [refuse]       every request is declined          [refuse-once]  declined once, then answers
  *   [invent]       the report adds a made-up number   [ai-block]     moderation blocks
- *   [mod-refuse]   moderation is declined
+ *   [mod-refuse]   moderation is declined         [spend]        the report puts the amount spent in a non-Budget section
  * It repeats its suggestions reworded, so "don't suggest this again" is tested against rewording.
  */
 import type { AiReportText, AiReview, ModerationVerdict, StatusFacts } from "@rakuplan/shared";
@@ -55,7 +55,10 @@ export class FakeEngine implements AiEngine {
       usage: usage("claude-haiku-5-5"),
       value: {
         headline: `A steady week: ${facts.percent}% done${facts.planTitle.includes("[invent]") ? " and $5,000 saved" : ""}.`,
-        sections: [{ title: "Done", text: facts.doneSince.length ? facts.doneSince.map((d) => d.title).join(", ") + "." : "Nothing new this week." }],
+        sections: [
+          { title: "Done", text: facts.doneSince.length ? facts.doneSince.map((d) => d.title).join(", ") + "." : "Nothing new this week." },
+          ...(facts.planTitle.includes("[spend]") && facts.budget ? [{ title: "Progress", text: `Spent ${facts.budget.actual} so far.` }] : []),
+        ],
       },
     };
   }
