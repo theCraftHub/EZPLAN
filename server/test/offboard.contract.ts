@@ -26,7 +26,7 @@ export function offboardContract(hostName: string, factory: HostFactory) {
       host = await factory.start({ testAuth: true });
       ({ id: org, workspaceId: ws } = (await req("POST", "/api/orgs", { name: "Elm Co", people: 6 }, OLU)).body as { id: string; workspaceId: string });
       await req("PUT", `/api/orgs/${org}/settings`, { preset: "open" }, OLU);
-      const sent = (await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "max@elm.test" }, { email: "zoe@elm.test" }, { email: "kit@elm.test" }] }, OLU)).body.invited as { email: string; link: string }[];
+      const sent = (await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "max@elm.test", added: ["plans.create"] }, { email: "zoe@elm.test" }, { email: "kit@elm.test", added: ["plans.create"] }] }, OLU)).body.invited as { email: string; link: string }[];
       for (const [who, i] of [[MAX, 0], [ZOE, 1], [KIT, 2]] as const) await req("POST", `/api/join/${sent[i]!.link.split("/join/")[1]}/accept`, {}, who);
       a = (await req("POST", "/api/plans", { workspaceId: ws, text: plan("Dock A") }, MAX)).body.id;
       b = (await req("POST", "/api/plans", { workspaceId: ws, text: plan("Dock B") }, OLU)).body.id;

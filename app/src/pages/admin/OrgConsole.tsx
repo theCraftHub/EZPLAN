@@ -13,8 +13,9 @@ import { Link, useRouter } from "../../lib/router";
 import { Button, Card, Notice, PageTitle, Spinner } from "../../ui/kit";
 import { PeopleEditor, ROLE_WORD, usePeopleList } from "../../ui/PeopleEditor";
 import { AuditLog, CommandBar, Domains, Offboarding, Rules } from "./ConsoleMore";
+import { ConsolePlanRequests } from "../PlanRequests";
 
-const SECTIONS = ["overview", "people", "add", "offboard", "licenses", "rules", "domains", "audit"] as const;
+const SECTIONS = ["overview", "people", "add", "offboard", "requests", "licenses", "rules", "domains", "audit"] as const;
 type Section = (typeof SECTIONS)[number];
 const DAY = 86_400_000;
 const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal";
@@ -52,7 +53,7 @@ export function OrgConsole({ me, orgId, section }: { me: Me; orgId: string; sect
   if (error) return <Notice tone="bad">{error}</Notice>;
   if (!org || !people) return <Spinner label="Loading the admin console" />;
 
-  const titles: Record<Section, string> = { overview: "Overview", people: "People", add: "Add people", offboard: "Offboarding", licenses: "Licenses", rules: "Rules", domains: "Domains", audit: "Audit log" };
+  const titles: Record<Section, string> = { overview: "Overview", people: "People", add: "Add people", offboard: "Offboarding", requests: "Plan requests", licenses: "Licenses", rules: "Rules", domains: "Domains", audit: "Audit log" };
   const managedWs = me.workspaces.filter((w) => w.org_id === org.id && w.role === "manager");
   const groups: { heading: string; items: { to: string; label: string; cur: boolean; badge?: number }[] }[] = [
     { heading: "Manage", items: [
@@ -60,6 +61,7 @@ export function OrgConsole({ me, orgId, section }: { me: Me; orgId: string; sect
       { to: `/admin/org/${org.id}/people`, label: "People", cur: at === "people", ...(org.stats.invited ? { badge: org.stats.invited } : {}) },
       ...(org.can.people ? [{ to: `/admin/org/${org.id}/add`, label: "Add people", cur: at === "add" }] : []),
       { to: `/admin/org/${org.id}/offboard`, label: "Offboarding", cur: at === "offboard" },
+      ...(org.can.permissions?.includes("plans.approve") ? [{ to: `/admin/org/${org.id}/requests`, label: "Plan requests", cur: at === "requests" }] : []),
     ] },
     { heading: "Security and billing", items: [
       ...(!org.onboarding.done && org.can.settings ? [{ to: `/business/${org.id}`, label: "Finish setup", cur: false }] : []),
@@ -114,6 +116,7 @@ export function OrgConsole({ me, orgId, section }: { me: Me; orgId: string; sect
           {at === "people" && <People org={org} people={people.people} reclaimable={people.reclaimable} reload={reload} />}
           {at === "add" && <AddPeople org={org} reload={reload} done={() => go(`/admin/org/${org.id}/people`)} />}
           {at === "offboard" && <Offboarding org={org} people={people.people} me={me.user.id} reload={reload} />}
+          {at === "requests" && <ConsolePlanRequests orgId={org.id} />}
           {at === "rules" && <Rules org={org} reload={reload} />}
           {at === "domains" && <Domains org={org} reload={reload} />}
           {at === "audit" && <AuditLog org={org} />}

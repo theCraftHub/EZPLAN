@@ -5,6 +5,7 @@ import { OpsPage } from "./pages/OpsPage";
 import { SharedPlan } from "./pages/SharedPlan";
 import { rememberZone } from "./pages/Reminders";
 import { MasterPage } from "./pages/MasterPage";
+import { PlanRequestPage } from "./pages/PlanRequests";
 import { SafetyCasePage } from "./pages/SafetyCases";
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type Me } from "./lib/api";
@@ -43,6 +44,8 @@ function Routes({ me, onSignOut, onMe }: { me: Me; onSignOut: () => void; onMe: 
   if (mp && ["", "timeline", "departments", "discussion", "activity", "report"].includes(mp.view ?? "")) return <MasterPage key={mp.id} id={mp.id!} view={mp.view ?? ""} />;
   const casePage = match("/help/cases/:id", path);
   if (casePage) return <SafetyCasePage key={casePage.id} id={casePage.id!} />;
+  const planReq = match("/plan-requests/:id", path);
+  if (planReq) return <PlanRequestPage key={planReq.id} id={planReq.id!} />;
   const reqPage = match("/help/requests/:id", path);
   if (reqPage) return <RequestPage key={reqPage.id} id={reqPage.id!} />;
   const oc = match("/admin/org/:id", path) ?? match("/admin/org/:id/:section", path);

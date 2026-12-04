@@ -15,7 +15,7 @@ test("admin console part 2: command bar, offboarding, rules, domains, audit log"
   const tag = `${info.project.name}${Date.now() % 100000}`;
   await signIn(page, "Dana Reyes");
   const org = (await (await page.request.post("/api/orgs", { data: { name: `Cedar ${tag}`, people: 5 } })).json()) as { id: string; workspaceId: string };
-  const sent = (await (await page.request.post(`/api/orgs/${org.id}/invites`, { data: { people: [{ email: "ivan@northfield.example", name: "Ivan Petrov" }, { email: "mei@northfield.example", name: "Mei Chen" }] } })).json()) as { invited: { link: string }[] };
+  const sent = (await (await page.request.post(`/api/orgs/${org.id}/invites`, { data: { people: [{ email: "ivan@northfield.example", name: "Ivan Petrov", added: ["plans.create"] }, { email: "mei@northfield.example", name: "Mei Chen" }] } })).json()) as { invited: { link: string }[] };
   const ivan = await as(browser, page, "Ivan Petrov");
   const mei = await as(browser, page, "Mei Chen");
   for (const [p, i] of [[ivan, 0], [mei, 1]] as const) expect((await p.request.post(`/api/join/${sent.invited[i]!.link.split("/join/")[1]}/accept`, { data: {} })).status()).toBe(200);

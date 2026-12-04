@@ -1,9 +1,11 @@
 /**
  * New plan: get the prompt (for a chat that already discussed the project, or from the plan
  * wizard), paste or upload the reply, check the preview, say who has how much time, save.
+ * In a company workspace where the person may only ask for plans, the last step sends it for
+ * approval instead (with an optional note).
  */
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { ArrowLeft, Check, ClipboardCopy, Copy, FileUp, LayoutTemplate, MessagesSquare, PencilLine, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { ArrowLeft, Check, Send, ClipboardCopy, Copy, FileUp, LayoutTemplate, MessagesSquare, PencilLine, Sparkles } from "lucide-react";
 import { BRAND, FILE_EXTENSIONS, generatePrompt, pastPlanText, splitMasterText, TEMPLATES, templateText, WIZARD_QUESTIONS, wizardPrompt, type WizardAnswers } from "@rakuplan/shared";
 import { api, ApiError, type ImportPreview, type Me, type People, type PlanSummary } from "../lib/api";
 import { longDate, plural } from "../lib/format";
@@ -33,6 +35,13 @@ export function NewPlan({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
   const [master, setMaster] = useState<Awaited<ReturnType<typeof api.importMaster>> | null>(null);
   const fullTime = me.workspaces[0]?.work_week.hoursPerWeek ?? 40;
+  // Where the plan goes: workspaces I can add plans to or ask for one in (business setup picks its own).
+  const places = me.workspaces.filter((w) => (w.can ? w.can.create || w.can.request : w.role !== "viewer"));
+  // Your own workspace first, then one where you can save directly, so asking is always a choice.
+  const [target, setTarget] = useState<string | undefined>(() => q.get("ws") ?? (places.find((w) => !w.org_id) ?? places.find((w) => w.can?.create) ?? places[0])?.id);
+  const place = me.workspaces.find((w) => w.id === target);
+  const asking = !!place?.org_id && !!place.can && !place.can.create && place.can.request;
+  const [sent, setSent] = useState<{ title: string; where: string } | null>(null);
 
   const check = async (body = text) => {
     setError("");
@@ -60,12 +69,25 @@ export function NewPlan({ me }: { me: Me }) {
     setBusy(true);
     try {
       // From business setup: the plan goes into the company workspace (/new?ws=…).
-      const ws = new URLSearchParams(location.search).get("ws") ?? undefined;
-      const r = await api.createPlan(text, withPeople, fileName, ws);
+      const r = await api.createPlan(text, withPeople, fileName, target);
       if (setup) { await api.saveOnboarding(setup, { step: "live", firstPlanId: r.id }).catch(() => {}); go(`/business/${setup}/live`, { replace: true }); return; }
       go(`/p/${r.id}`, { replace: true });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Couldn't save. Check your connection and try again.");
+      setBusy(false);
+    }
+  };
+
+  const ask = async (note: string) => {
+    if (!target || !preview) return;
+    setError("");
+    setBusy(true);
+    try {
+      await api.askPlan(target, text, preview.plan.title, note);
+      setSent({ title: preview.plan.title, where: place?.name ?? "" });
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Couldn't send it. Check your connection and try again.");
+    } finally {
       setBusy(false);
     }
   };
@@ -80,8 +102,15 @@ export function NewPlan({ me }: { me: Me }) {
           <Link to={`/business/${setup}/first`} className="flex min-h-11 items-center underline">Back to setup</Link>
         </div>
       )}
-      <PageTitle title="New plan" sub={step === "start" ? "Most people start from a chat where they've already talked the project through." : undefined} />
+      <PageTitle title={asking ? "Request a plan" : "New plan"} sub={step === "start" ? (asking ? `Make the plan as usual. In ${place!.name}, it goes to an approver before it's added.` : "Most people start from a chat where they've already talked the project through.") : undefined} />
       {error && <Notice tone="bad">{error}</Notice>}
+      {sent && (
+        <Card aria-label="Sent for approval" className="flex flex-col items-start gap-3">
+          <span className="flex items-center gap-2 text-lg font-bold"><Check aria-hidden size={22} className="text-good" /> Sent for approval</span>
+          <p className="m-0 text-[15px] text-ink-2">{sent.title} is waiting for an approver in {sent.where}. You'll get a notification when they decide; once approved, the plan is yours to run.</p>
+          <Link to="/" className="flex min-h-11 items-center font-semibold text-primary-ink underline">Back to Home</Link>
+        </Card>
+      )}
       {step === "start" && <Start onPick={(s) => { setFromWizard(false); if (s === "conversation") setPrompt(generatePrompt({ source: "conversation" })); setStep(s); }} />}
       {step === "conversation" && <Conversation prompt={prompt} setPrompt={setPrompt} fromWizard={fromWizard} onBack={back("start")} onNext={() => setStep("paste")} />}
       {step === "wizard" && <Wizard onBack={back("start")} onDone={(p) => { setFromWizard(true); setPrompt(p); setStep("conversation"); }} />}
@@ -102,7 +131,19 @@ export function NewPlan({ me }: { me: Me }) {
           </div>
         </Card>
       )}
-      {step === "preview" && preview && <Preview preview={preview} text={text} fileName={fileName} people={people} setPeople={setPeople} fullTime={fullTime} busy={busy} onBack={back("paste")} onSave={(p) => void save(p)} />}
+      {step === "preview" && preview && !sent && (
+        <Preview
+          preview={preview} text={text} fileName={fileName} people={people} setPeople={setPeople} fullTime={fullTime} busy={busy} onBack={back("paste")} onSave={(p) => void save(p)}
+          asking={asking} onAsk={(n) => void ask(n)}
+          where={!setup && places.length > 1 ? (
+            <label className="flex flex-col gap-1.5 text-sm font-semibold">Add it to
+              <select value={target} onChange={(e) => setTarget(e.target.value)} className="min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal">
+                {places.map((w) => <option key={w.id} value={w.id}>{w.name}{w.org_id && w.can && !w.can.create ? " (needs approval)" : ""}</option>)}
+              </select>
+            </label>
+          ) : null}
+        />
+      )}
     </>
   );
 }
@@ -254,14 +295,10 @@ function Paste(props: { text: string; setText: (t: string) => void; fileName: st
   );
 }
 
-function Preview(props: { preview: ImportPreview; text: string; fileName: string | undefined; people: People; setPeople: (p: People) => void; fullTime: number; busy: boolean; onBack: () => void; onSave: (p: People) => void }) {
+function Preview(props: { preview: ImportPreview; text: string; fileName: string | undefined; people: People; setPeople: (p: People) => void; fullTime: number; busy: boolean; onBack: () => void; onSave: (p: People) => void; asking: boolean; onAsk: (note: string) => void; where: ReactNode }) {
   const { preview, people, setPeople } = props;
   const [live, setLive] = useState<ImportPreview>(preview);
   const [updating, setUpdating] = useState(false);
-  const plan = preview.plan;
-  const tasks = useMemo(() => plan.phases.flatMap((p) => p.tasks), [plan]);
-  const counted = tasks.filter((t) => !t.milestone);
-  const done = counted.filter((t) => t.status === "done").length;
   // The finish date updates as availability is typed (the server runs the same scheduler).
   useEffect(() => {
     if (!Object.keys(people).length) return setLive(preview);
@@ -275,38 +312,16 @@ function Preview(props: { preview: ImportPreview; text: string; fileName: string
   const addOff = (name: string, start: string, end: string) => setPeople({ ...people, [name]: { ...people[name], timeOff: [...(people[name]?.timeOff ?? []), { start, end }] } });
   const removeOff = (name: string, i: number) => setPeople({ ...people, [name]: { ...people[name], timeOff: (people[name]?.timeOff ?? []).filter((_, j) => j !== i) } });
   const solo = preview.people.length <= 1;
-  const findings = live.check.findings.slice(0, 5);
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_1.1fr]">
-      <Card aria-label="Your plan" className="flex flex-col gap-3">
-        <span className="text-xs font-bold tracking-wide text-primary-ink uppercase">Preview · not saved yet</span>
-        <h2 className="m-0 text-xl font-bold">{plan.title}</h2>
-        {plan.goal && <p className="m-0 text-[15px] text-ink-2">{plan.goal}</p>}
-        <p className="m-0 text-[15px]">{plural(plan.phases.length, "phase")} · {plural(counted.length, "task")}{done ? ` · ${done} already done` : ""} · {plural(tasks.filter((t) => t.milestone).length, "milestone")}</p>
-        <div className="rounded-xl bg-surface-2 p-3">
-          <span className="text-sm text-muted">Finish</span>
-          <p className="m-0 text-2xl font-bold" aria-live="polite">{longDate(live.finish)}{updating && <span className="ml-2 text-sm font-normal text-muted">updating…</span>}</p>
-        </div>
-        {preview.notices.map((n) => <Notice key={n} tone="info">{n}</Notice>)}
-        {preview.moderation === "review" && <Notice tone="warn">This plan will be saved privately and checked by our safety team before it can be shared.</Notice>}
-        <div className="flex flex-col gap-2">
-          <div className="flex items-baseline justify-between"><h3 className="m-0 text-base font-bold">Plan Check</h3><span className="text-sm font-bold text-good">{live.check.score} / 100</span></div>
-          {findings.length === 0 && <p className="m-0 text-sm text-ink-2">No problems found.</p>}
-          <ul className="m-0 flex list-none flex-col gap-2 p-0">
-            {findings.map((f, i) => (
-              <li key={i} className={`rounded-xl px-3 py-2 text-sm leading-relaxed ${f.severity === "problem" ? "bg-bad-soft text-bad" : f.severity === "warning" ? "bg-warn-soft text-warn" : "bg-surface-2 text-ink-2"}`}>
-                <span className="font-bold">{f.severity === "problem" ? "Problem: " : f.severity === "warning" ? "Check: " : "Tip: "}</span>{f.message}
-              </li>
-            ))}
-          </ul>
-        </div>
-      </Card>
-
+      <PlanPreviewCard preview={preview} live={live} updating={updating} />
+      {props.asking ? <AskCard where={props.where} busy={props.busy} onBack={props.onBack} onAsk={props.onAsk} /> : (
       <Card aria-label="Availability" className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
           <h2 className="m-0 text-lg font-bold">{solo ? "How much time can you give this each week?" : "How much time can each person give this project?"}</h2>
           <p className="m-0 text-sm text-ink-2">Dates are only right if they know who's free. Skip this and everyone counts as full time ({props.fullTime} h/week); you can change it later.</p>
         </div>
+        {props.where}
         {(preview.people.length ? preview.people : ["You"]).map((name) => (
           <PersonRow key={name} name={name} fullTime={props.fullTime} hours={people[name]?.hoursPerWeek} timeOff={people[name]?.timeOff ?? []} onHours={(h) => setHours(name, h)} onAddOff={(s, e) => addOff(name, s, e)} onRemoveOff={(i) => removeOff(name, i)} />
         ))}
@@ -316,7 +331,63 @@ function Preview(props: { preview: ImportPreview; text: string; fileName: string
           {Object.keys(people).length === 0 && <Button variant="ghost" onClick={() => props.onSave({})} disabled={props.busy}>Skip for now</Button>}
         </div>
       </Card>
+      )}
     </div>
+  );
+}
+
+/** The last step when the plan needs approval: an optional note, then send. */
+function AskCard({ where, busy, onBack, onAsk }: { where: ReactNode; busy: boolean; onBack: () => void; onAsk: (note: string) => void }) {
+  const [note, setNote] = useState("");
+  return (
+    <Card aria-label="Send for approval" className="flex flex-col gap-4">
+      <div className="flex flex-col gap-1">
+        <h2 className="m-0 text-lg font-bold">Send it for approval</h2>
+        <p className="m-0 text-sm text-ink-2">In this company workspace, new plans are approved first. An approver sees this preview; once they approve, the plan is added with you as its maker, and you can say who has how much time.</p>
+      </div>
+      {where}
+      <label className="flex flex-col gap-1.5 text-sm font-semibold">Note for the approver (optional)
+        <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} rows={3} placeholder="For example: why it's needed, or by when" className="rounded-xl border border-line bg-surface px-3 py-2 text-base font-normal" />
+      </label>
+      <div className="flex flex-wrap gap-2 pt-1">
+        <Button variant="secondary" onClick={onBack}><ArrowLeft aria-hidden size={18} /> Back</Button>
+        <Button onClick={() => onAsk(note)} disabled={busy}><Send aria-hidden size={18} /> {busy ? "Sending…" : "Send for approval"}</Button>
+      </div>
+    </Card>
+  );
+}
+
+/** The plan as it would be saved: title, size, finish date, notices and Plan Check (also shown to approvers). */
+export function PlanPreviewCard({ preview, live = preview, updating = false, kicker = "Preview · not saved yet" }: { preview: ImportPreview; live?: ImportPreview; updating?: boolean; kicker?: string }) {
+  const plan = preview.plan;
+  const tasks = useMemo(() => plan.phases.flatMap((p) => p.tasks), [plan]);
+  const counted = tasks.filter((t) => !t.milestone);
+  const done = counted.filter((t) => t.status === "done").length;
+  const findings = live.check.findings.slice(0, 5);
+  return (
+    <Card aria-label="Your plan" className="flex flex-col gap-3">
+      <span className="text-xs font-bold tracking-wide text-primary-ink uppercase">{kicker}</span>
+      <h2 className="m-0 text-xl font-bold">{plan.title}</h2>
+      {plan.goal && <p className="m-0 text-[15px] text-ink-2">{plan.goal}</p>}
+      <p className="m-0 text-[15px]">{plural(plan.phases.length, "phase")} · {plural(counted.length, "task")}{done ? ` · ${done} already done` : ""} · {plural(tasks.filter((t) => t.milestone).length, "milestone")}</p>
+      <div className="rounded-xl bg-surface-2 p-3">
+        <span className="text-sm text-muted">Finish</span>
+        <p className="m-0 text-2xl font-bold" aria-live="polite">{longDate(live.finish)}{updating && <span className="ml-2 text-sm font-normal text-muted">updating…</span>}</p>
+      </div>
+      {preview.notices.map((n) => <Notice key={n} tone="info">{n}</Notice>)}
+      {preview.moderation === "review" && <Notice tone="warn">This plan will be saved privately and checked by our safety team before it can be shared.</Notice>}
+      <div className="flex flex-col gap-2">
+        <div className="flex items-baseline justify-between"><h3 className="m-0 text-base font-bold">Plan Check</h3><span className="text-sm font-bold text-good">{live.check.score} / 100</span></div>
+        {findings.length === 0 && <p className="m-0 text-sm text-ink-2">No problems found.</p>}
+        <ul className="m-0 flex list-none flex-col gap-2 p-0">
+          {findings.map((f, i) => (
+            <li key={i} className={`rounded-xl px-3 py-2 text-sm leading-relaxed ${f.severity === "problem" ? "bg-bad-soft text-bad" : f.severity === "warning" ? "bg-warn-soft text-warn" : "bg-surface-2 text-ink-2"}`}>
+              <span className="font-bold">{f.severity === "problem" ? "Problem: " : f.severity === "warning" ? "Check: " : "Tip: "}</span>{f.message}
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Card>
   );
 }
 

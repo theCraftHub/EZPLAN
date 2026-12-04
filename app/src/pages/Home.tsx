@@ -7,6 +7,7 @@ import { api, ApiError, type Me, type PlanSummary } from "../lib/api";
 import { shortDate, plural } from "../lib/format";
 import { Link, useRouter } from "../lib/router";
 import { Button, Card, HealthChip, Notice, PageTitle, ProgressRing, Spinner } from "../ui/kit";
+import { PlanRequestsHome } from "./PlanRequests";
 
 /** Home: every active plan at a glance (progress, health, finish, next milestone). */
 export function Home({ me }: { me: Me }) {
@@ -44,6 +45,7 @@ export function Home({ me }: { me: Me }) {
           <Button onClick={() => go(`/business/${o.id}/${o.setup!.step}`)}>Continue setup</Button>
         </Card>
       ))}
+      <PlanRequestsHome me={me} />
       {offlineSince && <Notice tone="warn">You're offline. These are your plans as of {new Date(offlineSince).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}. Plans you've opened on this device work offline; others need a connection.</Notice>}
       {error && <Notice tone="bad">{error}</Notice>}
       {!plans && !error && <Spinner label="Loading your plans" />}

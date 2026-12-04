@@ -273,7 +273,9 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
     });
 
     it("escalation: a Department admin's offboarding hands over only their department's plans and tasks; orphans are theirs only", async () => {
-      const mine = (await req("POST", "/api/plans", { workspaceId: ws, text: "---\nrakuplan: 1\ntitle: Mo's own\n---\n## P1: Work\n- [ ] T1: Do (1d)" }, MEM)).body.id as string;
+      // Members ask for company plans; approved, the plan is theirs.
+      const asked = (await req("POST", `/api/workspaces/${ws}/plan-requests`, { text: "---\nrakuplan: 1\ntitle: Mo's own\n---\n## P1: Work\n- [ ] T1: Do (1d)" }, MEM)).body.id as string;
+      const mine = (await req("POST", `/api/plan-requests/${asked}`, { decision: "approve" }, OWNER)).body.planId as string;
       const yardMade = (await req("POST", "/api/plans", { workspaceId: yard, text: "---\nrakuplan: 1\ntitle: Yard build\n---\n## P1: Work\n- [ ] T1: Dig (1d)" }, OWNER)).body.id as string;
       await host.sql!(`UPDATE plans SET created_by = 'u-pm' WHERE id = ?`, [yardMade]);
       const yardTask = (await req("POST", "/api/plans", { workspaceId: yard, text: "---\nrakuplan: 1\ntitle: Yard tasks\n---\n## P1: Work\n- [ ] T1: Fence (1d)\n  owner: Mo Member" }, OWNER)).body.id as string;

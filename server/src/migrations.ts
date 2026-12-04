@@ -284,6 +284,15 @@ export const MIGRATIONS: Migration[] = [
       `CREATE TABLE budget_grants (plan_id TEXT NOT NULL REFERENCES plans(id), kind TEXT NOT NULL CHECK (kind IN ('user', 'department')), value TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (plan_id, kind, value))`,
     ],
   },
+  {
+    id: 27,
+    name: "plan requests: company plans asked for by people who can't make them directly, approved or denied",
+    statements: [
+      `CREATE TABLE plan_requests (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), workspace_id TEXT NOT NULL REFERENCES workspaces(id), title TEXT NOT NULL, text TEXT NOT NULL, note TEXT, requested_by TEXT NOT NULL REFERENCES users(id), status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied')), decided_by TEXT REFERENCES users(id), reason TEXT, plan_id TEXT, created_at INTEGER NOT NULL, decided_at INTEGER)`,
+      `CREATE INDEX plan_requests_org ON plan_requests(org_id, status, created_at)`,
+      `CREATE INDEX plan_requests_user ON plan_requests(requested_by, created_at)`,
+    ],
+  },
 ];
 
 /** Applies any migrations not yet applied. Safe to call on every start-up. */

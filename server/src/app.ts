@@ -51,6 +51,7 @@ import { audit, companyOf, isInsider, registerOrgRoutes } from "./orgs";
 import { hasPermission, opensConsoleFor, permissionsOf, registerPermissionRoutes } from "./permissions";
 import { registerOrgPeopleRoutes } from "./orgPeople";
 import { registerOffboardRoutes } from "./orgOffboard";
+import { registerPlanRequestRoutes, type ImportWorkspace } from "./planRequests";
 import { countEvent, recordError, registerOpsRoutes } from "./opsPage";
 import { registerPublicShareRoute, registerShareRoutes } from "./shares";
 import { runJobs, type JobDeps, type JobFilter } from "./jobs";
@@ -336,8 +337,18 @@ export function createApp(ports: Ports) {
       const p = await permissionsOf(db, o.id, user.id);
       if (p) orgs.push({ ...o, role: p.role, console: opensConsoleFor(p) });
     }
+    // What the person may do in each company workspace (the New plan screen and Home follow it; the server checks again).
+    const perms = new Map<string, Awaited<ReturnType<typeof permissionsOf>>>();
+    const canIn = async (w: { id: string; role: string; org_id: string | null }) => {
+      if (!w.org_id) return { create: w.role !== "viewer", request: false, approve: false };
+      if (!perms.has(w.org_id)) perms.set(w.org_id, await permissionsOf(db, w.org_id, user.id));
+      const p = perms.get(w.org_id), scope = { workspaces: [w.id] };
+      return { create: w.role !== "viewer" && hasPermission(p, "plans.create", scope), request: hasPermission(p, "plans.request", scope), approve: hasPermission(p, "plans.approve", scope) };
+    };
+    const withCan = [];
+    for (const w of workspaces as { id: string; role: string; org_id: string | null; work_week: unknown }[]) withCan.push({ ...w, work_week: JSON.parse(String(w.work_week)), can: await canIn(w) });
     const safetyOpen = platformAdmin ? Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM safety_holds WHERE status = 'held'`))?.n ?? 0) : 0;
-    return c.json({ user, platformAdmin, safetyOpen, supportOpen: platformAdmin ? await supportOpen(db) : 0, unread: await unreadCount(db, user.id), orgs, workspaces: workspaces.map((w) => ({ ...w, work_week: JSON.parse(String(w.work_week)) })) });
+    return c.json({ user, platformAdmin, safetyOpen, supportOpen: platformAdmin ? await supportOpen(db) : 0, unread: await unreadCount(db, user.id), orgs, workspaces: withCan });
   });
 
   /** Availability saved for a plan, by name (what the scheduler and Plan Check use). */
@@ -367,10 +378,10 @@ export function createApp(ports: Ports) {
     const body = await c.req.json<{ text?: unknown; fileName?: unknown; workspaceId?: unknown; people?: unknown }>().catch(() => null);
     if (!body || typeof body.text !== "string") return { error: c.json({ error: "Send the plan as text." }, 400) };
     if (body.text.length > MAX_BODY_CHARS) return { error: c.json({ error: "This text is too long (over 1,000,000 characters)." }, 413) };
-    const workspace = await db.first<{ workspace_id: string; role: Role; work_week: string }>(
+    const workspace = await db.first<ImportWorkspace & { role: Role }>(
       typeof body.workspaceId === "string"
-        ? `SELECT m.workspace_id, m.role, w.work_week FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.workspace_id = ?`
-        : `SELECT m.workspace_id, m.role, w.work_week FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at LIMIT 1`,
+        ? `SELECT m.workspace_id, m.role, w.work_week, w.org_id FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.workspace_id = ?`
+        : `SELECT m.workspace_id, m.role, w.work_week, w.org_id FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at LIMIT 1`,
       typeof body.workspaceId === "string" ? [user.id, body.workspaceId] : [user.id],
     );
     if (!workspace) return { error: c.json({ error: "That workspace doesn't exist or you aren't in it." }, 404) };
@@ -386,24 +397,28 @@ export function createApp(ports: Ports) {
         people[name.trim()] = a;
       }
     }
-    const members = await db.all<{ name: string }>(`SELECT u.name FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`, [workspace.workspace_id]);
-    const preview = await importPlan(
-      { source: typeof body.fileName === "string" ? "upload" : "paste", text: body.text, ...(typeof body.fileName === "string" ? { fileName: body.fileName } : {}) },
-      { importerName: user.name, editablePlanIds: new Set(), memberNames: members.map((m) => m.name), today: clock.today(), ...(ai.moderator(user, workspace.workspace_id) ? { moderate: ai.moderator(user, workspace.workspace_id)! } : {}) },
-    );
-    if (!preview.ok || !preview.plan) return { error: c.json({ error: preview.notices[0] ?? "This plan couldn't be read.", notices: preview.notices, parseIssues: preview.parseIssues, moderation: preview.moderation }, 422) };
-    const workWeek = parseWorkWeek(workspace.work_week);
-    return { workspace, preview, plan: preview.plan, people, workWeek };
+    const r = await checkImport(user, workspace, body.text, typeof body.fileName === "string" ? body.fileName : undefined, people);
+    return "error" in r ? { error: c.json(r.error, 422) } : r;
   }
 
-  // The preview screen: the plan as it would be saved, its Plan Check and finish date with the
-  // availability typed so far. Nothing is stored.
-  app.post("/api/plans/preview", async (c) => {
-    const r = await readImport(c, c.get("user"));
-    if ("error" in r) return r.error;
+  /** Checks plan text as `user` would add it to `workspace` (import checks, moderation). Nothing is stored. */
+  async function checkImport(user: User, workspace: ImportWorkspace, text: string, fileName?: string, people: Record<string, PersonAvailability> = {}) {
+    const members = await db.all<{ name: string }>(`SELECT u.name FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`, [workspace.workspace_id]);
+    const moderate = ai.moderator(user, workspace.workspace_id);
+    const preview = await importPlan(
+      { source: fileName !== undefined ? "upload" : "paste", text, ...(fileName !== undefined ? { fileName } : {}) },
+      { importerName: user.name, editablePlanIds: new Set(), memberNames: members.map((m) => m.name), today: clock.today(), ...(moderate ? { moderate } : {}) },
+    );
+    if (!preview.ok || !preview.plan) return { error: { error: preview.notices[0] ?? "This plan couldn't be read.", notices: preview.notices, parseIssues: preview.parseIssues, moderation: preview.moderation } };
+    return { workspace, preview, plan: preview.plan, people, workWeek: parseWorkWeek(workspace.work_week) };
+  }
+  type CheckedImport = Exclude<Awaited<ReturnType<typeof checkImport>>, { error: unknown }>;
+
+  /** What the preview screen shows: the plan as it would be saved, its Plan Check and finish date. */
+  function previewOf(r: CheckedImport) {
     const today = clock.today();
     const schedule = levelPlan(r.plan, { workWeek: r.workWeek, today, people: r.people });
-    return c.json({
+    return {
       plan: r.plan,
       people: planPeople(r.plan),
       workWeek: r.workWeek,
@@ -414,8 +429,42 @@ export function createApp(ports: Ports) {
       moderation: r.preview.moderation.verdict,
       suggestedPeople: r.preview.suggestedPeople,
       sensitiveFlags: r.preview.sensitiveFlags,
-    });
+    };
+  }
+
+  /** Saves a checked plan with `user` as its maker (held for review when moderation says so). */
+  async function savePlan(user: User, r: CheckedImport, title?: string) {
+    const id = crypto.randomUUID();
+    const now = clock.now();
+    const plan = { ...r.plan, id, ...(title ? { title } : {}) };
+    const state = r.preview.moderation.verdict === "review" ? "review" : "active";
+    await db.batch([
+      { sql: `INSERT INTO plans (id, workspace_id, title, state, room, version, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`, params: [id, r.workspace.workspace_id, plan.title, state, newRoomJson(plan), user.id, now, now] },
+      { sql: `INSERT INTO plan_versions (plan_id, version, reason, snapshot, created_by, created_at) VALUES (?, 0, 'import', ?, ?, ?)`, params: [id, JSON.stringify(plan), user.id, now] },
+      ...Object.entries(r.people).map(([name, a]) => ({ sql: `INSERT INTO plan_people (plan_id, name_key, name, availability, updated_at) VALUES (?, ?, ?, ?, ?)`, params: [id, name.toLowerCase(), name, JSON.stringify(a), now] })),
+    ]);
+    if (state === "review") await ai.hold(id, user, "moderation", r.preview.moderation.category ?? null, body0(plan));
+    return { id, state };
+  }
+
+  /** Why `user` may not add plans of this kind to a company workspace directly, or null (personal workspaces: always null). */
+  async function companyPlanProblem(userId: string, orgId: string | null | undefined, workspaceId: string, key: "plans.create" | "plans.master"): Promise<string | null> {
+    if (!orgId) return null;
+    const p = await permissionsOf(db, orgId, userId);
+    if (hasPermission(p, key, { workspaces: [workspaceId] })) return null;
+    if (key === "plans.master") return "Your role can't make master plans in this company workspace.";
+    return hasPermission(p, "plans.request", { workspaces: [workspaceId] }) ? "Your role can't make plans in this company workspace directly. Ask for this plan instead." : "Your role can't make plans in this company workspace.";
+  }
+
+  // The preview screen: the plan as it would be saved, its Plan Check and finish date with the
+  // availability typed so far. Nothing is stored.
+  app.post("/api/plans/preview", async (c) => {
+    const r = await readImport(c, c.get("user"));
+    if ("error" in r) return r.error;
+    return c.json(previewOf(r));
   });
+
+  registerPlanRequestRoutes(app, { db, clock, check: checkImport, previewOf, save: savePlan });
 
   // A whole master plan from one text (`# Plan: Title` sections): each part goes through the same
   // import checks as a single plan; with dryRun, only the check.
@@ -427,14 +476,16 @@ export function createApp(ports: Ports) {
     const split = splitMasterText(body.text, BRAND.formatKey);
     if (!split) return c.json({ error: "This isn't a master plan: it has no \"# Plan:\" headings." }, 400);
     if (split.plans.length > 30) return c.json({ error: "A master plan can hold up to 30 plans." }, 400);
-    const workspace = await db.first<{ workspace_id: string; role: Role }>(
+    const workspace = await db.first<{ workspace_id: string; role: Role; org_id: string | null }>(
       typeof body.workspaceId === "string"
-        ? `SELECT m.workspace_id, m.role FROM members m WHERE m.user_id = ? AND m.workspace_id = ?`
-        : `SELECT m.workspace_id, m.role FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at LIMIT 1`,
+        ? `SELECT m.workspace_id, m.role, w.org_id FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.workspace_id = ?`
+        : `SELECT m.workspace_id, m.role, w.org_id FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.created_at LIMIT 1`,
       typeof body.workspaceId === "string" ? [user.id, body.workspaceId] : [user.id],
     );
     if (!workspace) return c.json({ error: "That workspace doesn't exist or you aren't in it." }, 404);
     if (workspace.role === "viewer") return c.json({ error: "Viewers can't add plans to this workspace." }, 403);
+    const masterProblem = await companyPlanProblem(user.id, workspace.org_id, workspace.workspace_id, "plans.master");
+    if (masterProblem) return c.json({ error: masterProblem }, 403);
     const members = (await db.all<{ name: string }>(`SELECT u.name FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`, [workspace.workspace_id])).map((m) => m.name);
     const moderate = ai.moderator(user, workspace.workspace_id);
     const check = async (text: string) => importPlan({ source: "paste", text }, { importerName: user.name, editablePlanIds: new Set(), memberNames: members, today: clock.today(), ...(moderate ? { moderate } : {}) });
@@ -473,16 +524,9 @@ export function createApp(ports: Ports) {
     const user = c.get("user");
     const r = await readImport(c, user);
     if ("error" in r) return r.error;
-    const id = crypto.randomUUID();
-    const now = clock.now();
-    const plan = { ...r.plan, id };
-    const state = r.preview.moderation.verdict === "review" ? "review" : "active";
-    await db.batch([
-      { sql: `INSERT INTO plans (id, workspace_id, title, state, room, version, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`, params: [id, r.workspace.workspace_id, plan.title, state, newRoomJson(plan), user.id, now, now] },
-      { sql: `INSERT INTO plan_versions (plan_id, version, reason, snapshot, created_by, created_at) VALUES (?, 0, 'import', ?, ?, ?)`, params: [id, JSON.stringify(plan), user.id, now] },
-      ...Object.entries(r.people).map(([name, a]) => ({ sql: `INSERT INTO plan_people (plan_id, name_key, name, availability, updated_at) VALUES (?, ?, ?, ?, ?)`, params: [id, name.toLowerCase(), name, JSON.stringify(a), now] })),
-    ]);
-    if (state === "review") await ai.hold(id, user, "moderation", r.preview.moderation.category ?? null, body0(r.plan));
+    const problem = await companyPlanProblem(user.id, r.workspace.org_id, r.workspace.workspace_id, "plans.create");
+    if (problem) return c.json({ error: problem }, 403);
+    const { id, state } = await savePlan(user, r);
     return c.json({ id, state, notices: r.preview.notices, parseIssues: r.preview.parseIssues, check: r.preview.check }, 201);
   });
 

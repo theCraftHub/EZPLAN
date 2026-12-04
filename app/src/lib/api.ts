@@ -16,7 +16,8 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export interface Me {
   user: { id: string; name: string; email: string };
-  workspaces: { id: string; name: string; role: "manager" | "editor" | "viewer"; work_week: WorkWeek; org_id?: string | null }[];
+  /** `can`: what I may do with plans there (company workspaces follow my permissions). */
+  workspaces: { id: string; name: string; role: "manager" | "editor" | "viewer"; work_week: WorkWeek; org_id?: string | null; can?: { create: boolean; request: boolean; approve: boolean } }[];
   /** On the owner's team (PLATFORM_ADMINS): sees the safety review queue. */
   platformAdmin?: boolean;
   safetyOpen?: number;
@@ -187,6 +188,13 @@ export interface ImportPreview {
 
 export type People = Record<string, PersonAvailability>;
 
+/** A company plan asked for by someone who can't make it directly. */
+export interface PlanRequest {
+  id: string; orgId: string; workspaceId: string; workspaceName: string; title: string; note: string | null;
+  requester: { id: string; name: string }; status: "pending" | "approved" | "denied"; decidedBy: string | null; reason: string | null;
+  planId: string | null; createdAt: number; decidedAt: number | null; mayDecide: boolean; orgName?: string;
+}
+
 export interface AiUsage {
   checks: { used: number; limit: number };
   reports: { used: number; limit: number };
@@ -245,6 +253,11 @@ export const api = {
   deleteTime: (planId: string, entryId: string) => call<{ ok: true }>(`/api/plans/${encodeURIComponent(planId)}/time/${encodeURIComponent(entryId)}`, { method: "DELETE" }),
   setPlanState: (id: string, state: "archived" | "active") => call<{ state: string }>(`/api/plans/${encodeURIComponent(id)}/state`, { method: "PUT", body: JSON.stringify({ state }) }),
   createPlan: (text: string, people: People = {}, fileName?: string, workspaceId?: string) => call<{ id: string; notices: string[] }>("/api/plans", { method: "POST", body: JSON.stringify({ text, people, ...(fileName ? { fileName } : {}), ...(workspaceId ? { workspaceId } : {}) }) }),
+  askPlan: (workspaceId: string, text: string, title: string, note: string) => call<{ id: string }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/plan-requests`, { method: "POST", body: JSON.stringify({ text, title, ...(note.trim() ? { note } : {}) }) }),
+  planRequests: (orgId: string) => call<{ canApprove: boolean; requests: PlanRequest[] }>(`/api/orgs/${encodeURIComponent(orgId)}/plan-requests`),
+  planRequest: (id: string) => call<PlanRequest>(`/api/plan-requests/${encodeURIComponent(id)}`),
+  planRequestPreview: (id: string) => call<ImportPreview>(`/api/plan-requests/${encodeURIComponent(id)}/preview`),
+  decidePlanRequest: (id: string, decision: "approve" | "deny", reason?: string) => call<{ status: string; planId?: string }>(`/api/plan-requests/${encodeURIComponent(id)}`, { method: "POST", body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }) }),
   setPerson: (planId: string, name: string, a: PersonAvailability) => call<{ name: string }>(`/api/plans/${encodeURIComponent(planId)}/people/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(a) }),
   workWeek: (workspaceId: string, w: WorkWeek, dryRun: boolean) => call<{ workWeek: WorkWeek; saved: boolean; impact: { planId: string; title: string; before: string; after: string }[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/work-week`, { method: "PUT", body: JSON.stringify({ ...w, dryRun }) }),
   update: (planId: string, ops: Op[]) => call<{ version: number; applied: number }>(`/api/plans/${encodeURIComponent(planId)}/update`, { method: "POST", body: JSON.stringify({ ops }) }),

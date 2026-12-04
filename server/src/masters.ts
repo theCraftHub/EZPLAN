@@ -12,12 +12,13 @@ import { canEdit, type Role } from "./roles";
 import { loadRoom, newRoomJson } from "./room";
 import { recordActivity } from "./activity";
 import { notify } from "./notify";
+import { hasPermission, permissionsOf } from "./permissions";
 
 type PlanRow = { id: string; title: string; workspace_id: string; master_id: string | null; plan_key: string | null; kind: string; lead_dept: string | null; needs_depts: string };
 export interface MasterDeps {
   db: Db;
   clock: Clock;
-  access: (planId: string, userId: string) => Promise<{ role: Role; workspace_id: string; work_week: string } | null>;
+  access: (planId: string, userId: string) => Promise<{ role: Role; workspace_id: string; work_week: string; org_id?: string | null } | null>;
   notFound: { error: string };
   workWeekOf: (wsId: string) => Promise<WorkWeek>;
 }
@@ -99,6 +100,8 @@ export function registerMasterRoutes(app: Hono<{ Variables: { user: User } }>, d
     if (ids.length < 1) return c.json({ error: "Choose at least one plan to put in it." }, 400);
     const first = await d.access(ids[0]!, user.id);
     if (!first) return c.json(d.notFound, 404);
+    // In a company workspace, master plans need "Create master plans".
+    if (first.org_id && !hasPermission(await permissionsOf(db, first.org_id, user.id), "plans.master", { workspaces: [first.workspace_id] })) return c.json({ error: "Your role can't make master plans in this company workspace." }, 403);
     const rows: PlanRow[] = [];
     for (const id of ids) {
       const g = await groupable(id, user, first.workspace_id);
