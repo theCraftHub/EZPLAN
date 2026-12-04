@@ -92,6 +92,8 @@ whole company (999+ people) set without typing them one by one.
 **Known limits**
 - Money a person types themselves into a status update outside its Budget section (headline or other
   sections) is shown to everyone who can read the plan's updates; only AI wording is checked.
+- AI-worded status reports never see money: the AI gets the facts without any money, and the Budget
+  section is always the plain wording added afterwards (only for readers with budget access).
 - Plan requests: approvers see a request's costs only if they hold `finance.budgets`; the costs are
   kept and saved when the plan is approved.
 
