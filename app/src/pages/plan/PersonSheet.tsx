@@ -7,6 +7,7 @@ import { api } from "../../lib/api";
 import { longDate } from "../../lib/format";
 import { HoursPicker } from "../../ui/HoursPicker";
 import { Button, Notice } from "../../ui/kit";
+import { usePlanCtx } from "./PlanContext";
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -17,6 +18,14 @@ export function PersonSheet({ planId, name, initial, workWeek, isNew, title, onS
   const [off, setOff] = useState(initial?.timeOff ?? []);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const ctx = usePlanCtx();
+  // Hourly rates are wages: only people with wage access (or a personal plan's budget viewers) see them.
+  const showRate = (ctx.money ?? "wages") === "wages";
+  // Company plans: the rate comes from the company unless the plan uses its own ("Use this rate on this plan").
+  const company = ctx.planRates !== undefined;
+  const ownAtStart = !company || (ctx.planRates ?? []).some((n) => n.toLowerCase() === name.toLowerCase());
+  const [own, setOwn] = useState(ownAtStart);
+  const companyRate = company && !ownAtStart ? initial?.rate : undefined;
   const [rate, setRate] = useState(initial?.rate?.toString() ?? "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -25,13 +34,18 @@ export function PersonSheet({ planId, name, initial, workWeek, isNew, title, onS
     const n = who.trim();
     if (!n) return setError("Enter a name.");
     if (!days.length) return setError("Pick at least one working day.");
-    const r = rate.trim() === "" ? undefined : Number(rate.replace(/,/g, ""));
+    // Using the company's rate: no rate is sent, so the plan keeps none of its own. Without wages none is
+    // sent either, and the server keeps what's there.
+    const typed = rate.trim() === "" ? undefined : Number(rate.replace(/,/g, ""));
+    const r = !showRate ? undefined : company && !own ? undefined : typed;
     if (r !== undefined && !(r >= 0 && r <= 100000)) return setError("Enter an hourly rate from 0 to 100,000, or leave it empty.");
+    if (showRate && company && own && r === undefined) return setError("Enter the rate to use on this plan, or untick \u201cUse this rate on this plan\u201d.");
     const a: PersonAvailability = { hoursPerWeek: hours, ...(r !== undefined ? { rate: Math.round(r * 100) / 100 } : {}), ...(JSON.stringify(days) !== JSON.stringify(workWeek.workdays) ? { workdays: days } : {}), ...(off.length ? { timeOff: off } : {}) };
     setBusy(true);
     try {
-      await api.setPerson(planId, n, a);
-      onSaved(n, a);
+      await api.setPerson(planId, n, a, showRate && company && own);
+      if (showRate && company) ctx.setPlanRate?.(n, own);
+      onSaved(n, company && !own && companyRate !== undefined ? { ...a, rate: companyRate } : a);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't save. Try again.");
       setBusy(false);
@@ -50,7 +64,15 @@ export function PersonSheet({ planId, name, initial, workWeek, isNew, title, onS
           {error && <Notice tone="bad">{error}</Notice>}
           {isNew && <label className="flex flex-col gap-1.5 text-sm font-semibold">Name<input autoFocus value={who} onChange={(e) => setWho(e.target.value)} placeholder="e.g. Sam" className="min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal" /></label>}
           <HoursPicker label="Hours a week for this project" value={hours} fullTime={workWeek.hoursPerWeek} workdays={days.length || 5} onChange={setHours} />
-          <label className="flex flex-col gap-1.5 text-sm font-semibold">Hourly rate (optional)<input inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} placeholder="e.g. 85" className="min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal" /><span className="font-normal text-muted">Used to work out costs from estimates and logged time. Everyone on this plan can see those costs, so the rate can be worked out from them.</span></label>
+          {showRate && !company && <label className="flex flex-col gap-1.5 text-sm font-semibold">Hourly rate (optional)<input inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} placeholder="e.g. 85" className="min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal" /><span className="font-normal text-muted">Used to work out costs from estimates and logged time. People who can see this plan's budget see those costs, so the rate can be worked out from them.</span></label>}
+          {showRate && company && (
+            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+              <legend className="mb-1 p-0 text-sm font-semibold">Hourly rate</legend>
+              <p className="m-0 text-sm text-ink-2">{own ? "This plan uses its own rate for them." : companyRate !== undefined ? `From the company: ${companyRate.toFixed(2)} an hour.` : ownAtStart ? "After saving, the company's rate applies, if it has one." : "The company has no rate for them."}</p>
+              <label className="flex min-h-11 items-center gap-3 text-[15px]"><input type="checkbox" className="h-5 w-5" checked={own} onChange={(e) => { setOwn(e.target.checked); if (e.target.checked && !rate) setRate(companyRate?.toString() ?? ""); }} /> Use this rate on this plan</label>
+              {own && <label className="flex flex-col gap-1.5 text-sm font-semibold">Rate on this plan<input inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} placeholder="e.g. 85" className="min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal" /><span className="font-normal text-muted">Stays the same when the company's rate changes. Untick to go back to the company's rate.</span></label>}
+            </fieldset>
+          )}
           <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
             <legend className="mb-2 p-0 text-sm font-semibold">Working days</legend>
             <div className="flex flex-wrap gap-1.5">

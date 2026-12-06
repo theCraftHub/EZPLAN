@@ -589,7 +589,10 @@ export function createApp(ports: Ports) {
     const a = await access(id, user.id);
     if (!a) return c.json(notFound, 404);
     if (!canEdit(a.role)) return c.json({ error: "You can view this plan but not change it." }, 403);
-    const availability = parseAvailability(await c.req.json().catch(() => null));
+    // "Use this rate on this plan" (pinRate): keep it as the plan's own rate even when it equals the company's.
+    const { pinRate: pin, ...body } = ((await c.req.json().catch(() => null)) ?? { bad: true }) as Record<string, unknown>;
+    const pinRate = pin === true;
+    const availability = parseAvailability(body);
     if (!availability || !name || name.length > 80) return c.json({ error: "This availability isn't valid. Hours a week must be 1 to 60." }, 400);
     // Hourly rates are wages: on company plans `finance.wages` (with budget access), on personal plans budget access.
     const level = await moneyLevel(db, id, user.id, a);
@@ -599,7 +602,7 @@ export function createApp(ports: Ports) {
       const was = await db.first<{ availability: string }>(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = ?`, [id, name.toLowerCase()]);
       const rate = was ? (JSON.parse(was.availability) as PersonAvailability).rate : undefined;
       if (rate !== undefined) availability.rate = rate;
-    } else if (availability.rate !== undefined && a.org_id) {
+    } else if (availability.rate !== undefined && a.org_id && !pinRate) {
       // The company's rate sent back as it came (saving hours) stays the company's, not a plan rate.
       const was = await db.first<{ availability: string }>(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = ?`, [id, name.toLowerCase()]);
       if ((was ? (JSON.parse(was.availability) as PersonAvailability).rate : undefined) === undefined && (await companyRates(db, id, [name])).get(name) === availability.rate) delete availability.rate;
@@ -758,6 +761,9 @@ export function createApp(ports: Ports) {
       canArchive: a.ws_role === "manager" || a.created_by === user.id,
       // Whether they see the plan's money (costs, totals, rates); see budgetAccess.ts.
       canSeeBudget: money !== "none",
+      money,
+      // Wage holders on company plans: the people whose rate is the plan's own (not the company's).
+      ...(money === "wages" && a.org_id ? { planRates: (await db.all<{ name: string; availability: string }>(`SELECT name, availability FROM plan_people WHERE plan_id = ?`, [id])).filter((r) => (JSON.parse(r.availability) as PersonAvailability).rate !== undefined).map((r) => r.name) } : {}),
       plan: planFor(room.plan, money),
       people: peopleFor(people, money),
       ...(money === "budget" ? { wageTotals } : {}),

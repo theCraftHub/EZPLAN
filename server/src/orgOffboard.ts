@@ -14,6 +14,7 @@ import { loadRoom } from "./room";
 import { audit, RULE_PRESETS, rulesOf, syncAccess, type RulePreset } from "./orgs";
 import { actOnProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
 import { planBulk } from "./orgPeople";
+import { hasWages, wagesChanged } from "./wages";
 
 export interface OffboardDeps { db: Db; clock: Clock; rooms: RoomHost; notFound: { error: string } }
 
@@ -171,6 +172,8 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     }
     await notify(db, now, { userId: targetId, kind: "company", text: `Your access to ${x.org.name}'s plans has ended`, link: "/" }, user.id);
     await audit(db, now, x.org.id, { id: user.id, name: user.name }, "person.offboarded", target.email, { signedOut: ended, plans: owned.length, tasks: tasks.reduce((n, t) => n + t.taskIds.length, 0), invites: summary.invites, to: Object.keys(handed).map((id) => people.find((p) => p.id === id)!.email) });
+    // Who is active decides company rates on plans (as a bulk deactivate): open plans with money reload.
+    if (await hasWages(db, x.org.id)) await wagesChanged(db, x.org.id);
     return c.json({ done: true, ...summary, sessions: ended });
   });
 

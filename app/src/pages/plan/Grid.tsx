@@ -11,6 +11,7 @@ import { Link } from "../../lib/router";
 import { useIsDesktop, useVisibleRows } from "../../lib/view";
 import { Card, Notice } from "../../ui/kit";
 import type { usePlanMath } from "./math";
+import { usePlanCtx } from "./PlanContext";
 
 type Math = NonNullable<ReturnType<typeof usePlanMath>>;
 const ROW = 40;
@@ -30,7 +31,8 @@ const COLS: { id: Col; label: string; w: number; sort: boolean }[] = [
   { id: "slip", label: "Vs baseline", w: 84, sort: true },
   { id: "cost", label: "Cost (planned/spent)", w: 120, sort: true },
 ];
-const GRID_W = COLS.reduce((s, c) => s + c.w, 0);
+/** Without budget access there's no Cost column (the server sends no costs either). */
+const colsFor = (money: boolean) => (money ? COLS : COLS.filter((c) => c.id !== "cost"));
 /** ID and Task stay pinned at the left while the other columns scroll, so you always see which row you're on. */
 const PIN: Partial<Record<Col, number>> = { id: 0, title: 52 };
 const pinned = (c: Col) => (PIN[c] === undefined ? "" : "sticky z-10 bg-surface");
@@ -39,6 +41,9 @@ type Row = { kind: "phase"; top: number; title: string; key: string } | { kind: 
 
 export function Grid({ plan, math, today, canEdit, edit, planId }: { plan: Plan; math: Math; today: string; canEdit: boolean; edit: (op: Op) => void; planId: string }) {
   const desktop = useIsDesktop();
+  const showMoney = usePlanCtx().money !== "none";
+  const cols = colsFor(showMoney);
+  const GRID_W = cols.reduce((s, c) => s + c.w, 0);
   const [sort, setSort] = useState<{ col: Col; down: boolean } | null>(null);
   const [zoom, setZoom] = useState<keyof typeof ZOOM>("Day");
   const { schedule } = math;
@@ -91,7 +96,7 @@ export function Grid({ plan, math, today, canEdit, edit, planId }: { plan: Plan;
         <div className="max-w-[64%] shrink-0 overflow-x-auto border-r border-line" style={{ width: GRID_W }} tabIndex={-1}>
           <div role="table" aria-label="Tasks" aria-rowcount={rows.length + 1} style={{ width: GRID_W }}>
             <div role="row" className={header}>
-              {COLS.map((c) => (
+              {cols.map((c) => (
                 <div key={c.id} role="columnheader" aria-sort={sort?.col === c.id ? (sort.down ? "descending" : "ascending") : "none"} className={`shrink-0 px-2 ${pinned(c.id)}`} style={{ width: c.w, left: PIN[c.id] }}>
                   {c.sort ? (
                     <button onClick={() => setSort(sort?.col === c.id ? (sort.down ? null : { col: c.id, down: true }) : { col: c.id, down: false })} className="flex min-h-9 items-center gap-1 text-xs font-bold text-muted uppercase">
@@ -105,7 +110,7 @@ export function Grid({ plan, math, today, canEdit, edit, planId }: { plan: Plan;
               {visible.map((r, i) => r.kind === "phase" ? (
                 <div key={`p-${r.key}`} role="row" aria-rowindex={range[0] + i + 2} className="absolute inset-x-0 flex items-center border-t border-line bg-surface-2 px-2 text-sm font-bold" style={{ top: r.top, height: PHASE_ROW }}><span role="cell" className="sticky left-2">{r.title}</span></div>
               ) : (
-                <TaskRow key={r.t.id} r={r} index={range[0] + i + 2} ids={ids} slip={math.variance.get(r.t.id)} canEdit={canEdit} edit={edit} />
+                <TaskRow key={r.t.id} r={r} index={range[0] + i + 2} ids={ids} slip={math.variance.get(r.t.id)} canEdit={canEdit} edit={edit} money={showMoney} />
               ))}
             </div>
           </div>
@@ -142,7 +147,7 @@ export function Grid({ plan, math, today, canEdit, edit, planId }: { plan: Plan;
 }
 
 /** One task's row of cells. Text cells become inputs when clicked; Enter saves, Escape cancels. */
-const TaskRow = memo(function TaskRow({ r, index, ids, slip, canEdit, edit }: { r: Extract<Row, { kind: "task" }>; index: number; ids: Set<string>; slip: number | undefined; canEdit: boolean; edit: (op: Op) => void }) {
+const TaskRow = memo(function TaskRow({ r, index, ids, slip, canEdit, edit, money }: { r: Extract<Row, { kind: "task" }>; index: number; ids: Set<string>; slip: number | undefined; canEdit: boolean; edit: (op: Op) => void; money: boolean }) {
   const { t, s } = r;
   const set = (field: "title" | "owner" | "estimate" | "depends" | "cost", value: unknown) => edit({ kind: "setField", taskId: t.id, field, value });
   const cell = (c: Col, children: ReactNode) => <div key={c} role="cell" className={`flex h-full shrink-0 items-center overflow-hidden px-2 text-[13px] ${pinned(c)}`} style={{ width: COLS.find((x) => x.id === c)!.w, left: PIN[c] }}>{children}</div>;
@@ -161,10 +166,10 @@ const TaskRow = memo(function TaskRow({ r, index, ids, slip, canEdit, edit }: { 
       {cell("takes", t.milestone ? "" : <Editable label={`How long ${t.title} takes`} value={t.estimate ? formatEstimate(t.estimate) : ""} canEdit={canEdit} check={(v) => !v.trim() || !!parseEstimate(v)} onSave={(v) => { const e = v.trim() ? parseEstimate(v) : null; if (JSON.stringify(e ?? null) !== JSON.stringify(t.estimate ?? null)) set("estimate", e ?? null); }} />)}
       {cell("waits", <Editable label={`What ${t.title} waits on`} value={formatDepends(t.depends)} canEdit={canEdit} check={(v) => parseDepends(v).every((d) => ids.has(d.id) && d.id !== t.id)} onSave={(v) => { const d = parseDepends(v); if (formatDepends(d) !== formatDepends(t.depends)) set("depends", d); }} />)}
       {cell("slip", slip ? <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${slip > 0 ? "bg-warn-soft text-warn" : "bg-good-soft text-good"}`}>{slip > 0 ? `+${slip}d` : `${slip}d`}</span> : t.planned ? <span className="text-xs text-muted">On time</span> : <span className="text-xs text-muted">–</span>)}
-      {cell("cost", t.milestone ? "" : <Editable label={`Cost of ${t.title}, planned/spent`} value={formatCost(t.cost)} canEdit={canEdit} check={(v) => !v.trim() || !!parseCost(v)} onSave={(v) => { const c = v.trim() ? parseCost(v) : null; if (JSON.stringify(c ?? null) !== JSON.stringify(t.cost ?? null)) set("cost", c ?? null); }} />)}
+      {money && cell("cost", t.milestone ? "" : <Editable label={`Cost of ${t.title}, planned/spent`} value={formatCost(t.cost)} canEdit={canEdit} check={(v) => !v.trim() || !!parseCost(v)} onSave={(v) => { const c = v.trim() ? parseCost(v) : null; if (JSON.stringify(c ?? null) !== JSON.stringify(t.cost ?? null)) set("cost", c ?? null); }} />)}
     </div>
   );
-}, (a, b) => a.r.t === b.r.t && a.r.s.start === b.r.s.start && a.r.s.end === b.r.s.end && a.r.s.overdue === b.r.s.overdue && a.r.top === b.r.top && a.index === b.index && a.slip === b.slip && a.canEdit === b.canEdit && a.edit === b.edit && a.ids === b.ids);
+}, (a, b) => a.r.t === b.r.t && a.r.s.start === b.r.s.start && a.r.s.end === b.r.s.end && a.r.s.overdue === b.r.s.overdue && a.r.top === b.r.top && a.index === b.index && a.slip === b.slip && a.canEdit === b.canEdit && a.edit === b.edit && a.ids === b.ids && a.money === b.money);
 
 function Editable({ label, value, canEdit, onSave, check, strong }: { label: string; value: string; canEdit: boolean; onSave: (v: string) => void; check?: (v: string) => boolean; strong?: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);

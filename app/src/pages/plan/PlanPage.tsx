@@ -2,7 +2,7 @@ import { Grid } from "./Grid";
 import { Risks } from "./Risks";
 import { planPeople } from "@rakuplan/shared";
 import { api } from "../../lib/api";
-import { useDeferredValue, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useMemo, useState } from "react";
 import { Present } from "../../ui/Present";
 import { ShareLinks } from "./ShareLinks";
 import { Archive, ShieldAlert, WifiOff } from "lucide-react";
@@ -32,7 +32,14 @@ export function PlanPage({ me, id, view }: { me: Me; id: string; view: string })
   const math = usePlanMath(settled, ctx);
   const [presenting, setPresenting] = useState(false);
   const role = room.detail?.role;
-  const planCtx = useMemo<PlanCtx>(() => ({ planId: id, canComment: canCommentRole(role), counts: room.comments.counts, tick: room.comments.tick, me: me.user.name, manager: role === "manager", people: room.detail?.people, workWeek: room.detail?.workWeek }), [id, role, room.comments, me.user.name, room.detail?.people, room.detail?.workWeek]);
+  // Rates made the plan's own (or given back to the company) since the plan was opened.
+  const [ownRates, setOwnRates] = useState<Record<string, boolean>>({});
+  const setPlanRate = useCallback((name: string, own: boolean) => setOwnRates((o) => ({ ...o, [name.toLowerCase()]: own })), []);
+  const loaded = room.detail?.planRates;
+  const planRates = useMemo(() => loaded && [...loaded.filter((n) => ownRates[n.toLowerCase()] !== false), ...Object.keys(ownRates).filter((k) => ownRates[k] && !loaded.some((n) => n.toLowerCase() === k))], [loaded, ownRates]);
+  // An older saved copy may only say whether they see the budget.
+  const money = room.detail ? room.detail.money ?? (room.detail.canSeeBudget === false ? "none" : "wages") : undefined;
+  const planCtx = useMemo<PlanCtx>(() => ({ planId: id, canComment: canCommentRole(role), counts: room.comments.counts, tick: room.comments.tick, me: me.user.name, manager: role === "manager", people: room.detail?.people, workWeek: room.detail?.workWeek, money, planRates, setPlanRate }), [id, role, room.comments, me.user.name, room.detail?.people, room.detail?.workWeek, money, planRates, setPlanRate]);
   if (room.error) return <Notice tone="bad">{room.error}</Notice>;
   if (!room.plan || !room.detail || !math) return <Spinner label="Opening the plan" />;
   const canEdit = canEditRole(room.detail.role);

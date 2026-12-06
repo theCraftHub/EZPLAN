@@ -126,7 +126,7 @@ export function TaskSheet({ task, plan, math, canEdit, edit, onClose, options, o
               ))}
             </section>
           )}
-          {ctx.planId && ctx.workWeek && <TaskMoney task={task} plan={plan} planId={ctx.planId} people={ctx.people ?? {}} workWeek={ctx.workWeek} canEdit={canEdit} edit={edit} />}
+          {ctx.planId && ctx.workWeek && <TaskMoney task={task} plan={plan} planId={ctx.planId} people={ctx.people ?? {}} workWeek={ctx.workWeek} canEdit={canEdit} edit={edit} noMoney={ctx.money === "none"} />}
           <label className="flex flex-col gap-1.5 text-sm font-semibold">Notes<textarea rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} disabled={!canEdit} className={`${field} py-2`} /></label>
           {canEdit && !task.milestone && task.status !== "skipped" && (
             <button onClick={() => { edit({ kind: "setStatus", taskId: task.id, status: "skipped" }); onClose(); }} className="min-h-11 self-start text-sm font-semibold text-ink-2 underline underline-offset-4">Skip this task</button>

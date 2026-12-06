@@ -119,6 +119,12 @@ export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User }
     return ["Plan managers", ...names];
   };
 
+  // The company's departments (names only) to choose from.
+  const departmentsIn = async (orgId: string) => {
+    const names = (await db.all<{ department: string }>(`SELECT DISTINCT department FROM org_members WHERE org_id = ? AND status = 'active' AND department IS NOT NULL`, [orgId])).map((x) => tidyDept(x.department)).filter(Boolean);
+    return [...new Map(names.map((n) => [deptKey(n), n])).values()].sort((x, y) => x.localeCompare(y));
+  };
+
   app.get("/api/plans/:id/budget-access", async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
@@ -126,7 +132,7 @@ export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User }
     if (!a) return c.json(d.notFound, 404);
     const r = await budgetRights(db, id, user.id, a);
     if (!r.see) return c.json({ error: "Only people who can see this plan's budget can see who else can." }, 403);
-    return c.json({ canManage: r.manage, grants: await budgetGrants(db, id), always: await always(a) });
+    return c.json({ canManage: r.manage, grants: await budgetGrants(db, id), always: await always(a), ...(r.manage && a.org_id ? { departments: await departmentsIn(a.org_id) } : {}) });
   });
 
   app.put("/api/plans/:id/budget-access", async (c) => {
@@ -178,6 +184,6 @@ export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User }
     }
     // Open connections carry the access they had when they opened: someone taken off gets no more money.
     await d.reconnectAll?.(id);
-    return c.json({ canManage: true, grants: after, always: await always(a) });
+    return c.json({ canManage: true, grants: after, always: await always(a), ...(a.org_id ? { departments: await departmentsIn(a.org_id) } : {}) });
   });
 }

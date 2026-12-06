@@ -31,7 +31,9 @@ const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(pre
 
 export function Overview(p: Props) {
   const { plan, math, today, canEdit, edit, planId, version, statusUpdate, people, workWeek, raidOpen, inMaster, wageTotals } = p;
-  const { me, manager, tick } = usePlanCtx();
+  const { me, manager, tick, money: level } = usePlanCtx();
+  // Without budget access there's no money anywhere: no Budget section, "Add costs" or over-budget line.
+  const noMoney = level === "none";
   const budget = usePlanBudget(plan, planId, people, workWeek, wageTotals);
   const workload = useWorkload(plan, math, people, workWeek, today);
   const activity = useActivity(planId, version + tick).items;
@@ -39,8 +41,8 @@ export function Overview(p: Props) {
   const [suppressions, setSuppressions] = useState<AiState["suppressions"]>([]);
   useEffect(() => { void api.ai(planId).then((a) => setSuppressions(a.suppressions)).catch(() => {}); }, [planId]);
   const attention = useMemo(
-    () => needsAttention({ plan, math, planId, me, manager, statusUpdateOverdue: statusUpdate.overdue, openIssues: raidOpen.issues, overBy: budget.overBy, currency: budget.currency, suppressions }),
-    [plan, math, planId, me, manager, statusUpdate.overdue, raidOpen.issues, budget.overBy, budget.currency, suppressions],
+    () => needsAttention({ plan, math, planId, me, manager, statusUpdateOverdue: statusUpdate.overdue, openIssues: raidOpen.issues, overBy: noMoney ? 0 : budget.overBy, currency: budget.currency, suppressions }),
+    [plan, math, planId, me, manager, statusUpdate.overdue, raidOpen.issues, budget.overBy, budget.currency, suppressions, noMoney],
   );
   const coming = useMemo(() => comingUp(plan, math, today), [plan, math, today]);
 
@@ -80,8 +82,16 @@ export function Overview(p: Props) {
     el.querySelector<HTMLButtonElement>("h2 button")?.focus({ preventScroll: true });
     setTarget(null);
   }, [target, prefs]);
-  const shown = prefs ?? normalizeSections(null);
-  const save = (next: SectionPrefs) => { setPrefs(next); if (savable.current) write(next); };
+  const saved = prefs ?? normalizeSections(null);
+  const shown = noMoney ? { ...saved, order: saved.order.filter((x) => x !== "budget") } : saved;
+  // The Budget section keeps its place in the saved order even while it's not shown.
+  const save = (n: SectionPrefs) => {
+    const order = [...n.order];
+    if (noMoney && !order.includes("budget") && saved.order.includes("budget")) order.splice(Math.min(saved.order.indexOf("budget"), order.length), 0, "budget");
+    const next = { ...n, order };
+    setPrefs(next);
+    if (savable.current) write(next);
+  };
   const toggle = (id: SectionId) => save({ ...shown, open: shown.open.includes(id) ? shown.open.filter((x) => x !== id) : [...shown.open, id] });
   /** Opens a section (showing it if hidden), then scrolls to it and focuses its header: for setup buttons and Needs attention lines. */
   const goTo = (id: SectionId) => {
@@ -113,7 +123,7 @@ export function Overview(p: Props) {
     switch (id) {
       case "milestones": return <MilestonesBody plan={plan} math={math} />;
       case "workload": return <WorkloadBody rows={workload} />;
-      case "budget": return <BudgetCard b={budget} planId={planId} />;
+      case "budget": return <BudgetCard b={budget} planId={planId} rates={level !== "budget"} />;
       case "baseline": return <Baseline plan={plan} math={math} planId={planId} canEdit={canEdit} />;
       case "update": return <LatestUpdate planId={planId} state={statusUpdate} />;
       case "check": return <PlanCheck planId={planId} onSuppressions={setSuppressions} plan={plan} math={math} canEdit={canEdit} edit={edit} />;
@@ -126,7 +136,7 @@ export function Overview(p: Props) {
 
   const setup = canEdit ? [
     !plan.baselineSet && <Button key="baseline" variant="secondary" onClick={() => goTo("baseline")}>Set baseline</Button>,
-    !hasBudget(budget) && <Button key="costs" variant="secondary" onClick={() => goTo("budget")}>Add costs</Button>,
+    !noMoney && !hasBudget(budget) && <Button key="costs" variant="secondary" onClick={() => goTo("budget")}>Add costs</Button>,
     !last && <Link key="update" to={`/p/${planId}/report`} className="inline-flex min-h-11 items-center rounded-xl border border-line bg-surface px-4 text-[15px] font-semibold text-ink hover:bg-surface-2">Post an update</Link>,
   ].filter(Boolean) : [];
   const visible = shown.order.filter((id) => !shown.hidden.includes(id));

@@ -94,7 +94,7 @@ export function budgetAccessContract(hostName: string, factory: HostFactory) {
       expect([await sees(HELP), await sees(AUD)]).toEqual([404, false]); // Helpdesk can't open it; the Auditor reads every plan, not its money
       const list = await get(`/api/plans/${plan}/budget-access`, FIN);
       expect(list.status).toBe(200);
-      expect(list.body).toEqual({ canManage: true, grants: { users: [], departments: [] }, always: ["Plan managers", "Bea Owner", "Fay Finance"] });
+      expect(list.body).toEqual({ canManage: true, grants: { users: [], departments: [] }, always: ["Plan managers", "Bea Owner", "Fay Finance"], departments: expect.any(Array) });
       for (const u of [MEM, ADMIN]) {
         const denied = await get(`/api/plans/${plan}/budget-access`, u);
         expect(denied.status).toBe(403);

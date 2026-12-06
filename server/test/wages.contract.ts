@@ -261,5 +261,40 @@ export function wagesContract(hostName: string, factory: HostFactory) {
       expect(items.find((i) => i.action === "department.rate" && i.target === "Yard" && i.detail.summary === "cleared the Yard department rate")).toBeTruthy();
       expect(items.find((i) => i.action === "people.invited" && JSON.stringify(i.detail).includes("uma@wage.test"))!.detail).toMatchObject({ wages: 1 });
     });
+
+    it("offboarding one person in a company with wages: open connections with money reload on their next message", async () => {
+      const c = await host.live!(`/api/plans/${plan}/live`, { user: FIN, origin: PUBLIC_URL });
+      if (!isClient(c)) throw new Error(`refused: ${c.status}`);
+      sockets.push(c);
+      c.send({ t: "hello" });
+      await c.next((m) => m.t === "welcome");
+      // Wil leaves: his own rate no longer applies (his name stays on the plan's history).
+      const off = await req("POST", `/api/orgs/${org}/offboard/u-ww`, { transferTo: "u-ws" }, OWNER);
+      expect(off.status).toBe(200);
+      expect((await req("POST", `/api/plans/${plan}/ops`, { opId: "wage-offboard", clientId: "t", op: { kind: "setField", taskId: "T1", field: "notes", value: ["Bring hoes"] } }, OWNER)).status).toBe(200);
+      expect(await Promise.race([c.closedBy, new Promise((r) => setTimeout(() => r("still open"), 5000))])).toBe(4003);
+    }, 60_000);
+
+    it("screens: the plan says each person's money level, wage holders learn which rates are the plan's own and may pin the company's; managers get department names to grant", async () => {
+      expect((await req("PUT", `/api/orgs/${org}/people/u-wp/permissions`, { added: ["finance.wages", "finance.budgets"] }, OWNER)).status).toBe(200);
+      // "Use this rate on this plan" keeps a rate equal to the company's as the plan's own.
+      expect((await req("PUT", `/api/plans/${plan}/people/Uma`, { hoursPerWeek: 20, rate: 31.5, pinRate: true }, PAY)).status).toBe(200);
+      expect((await host.sql!(`SELECT availability FROM plan_people WHERE plan_id = ? AND name_key = 'uma'`, [plan])).map((r) => JSON.parse(r.availability))).toEqual([{ hoursPerWeek: 20, rate: 31.5 }]);
+      const pay = (await get(`/api/plans/${plan}`, PAY)).body;
+      expect([pay.money, [...pay.planRates].sort()]).toEqual(["wages", ["Tia", "Uma"]]);
+      const own = (await get(`/api/plans/${plan}`, OWNER)).body;
+      expect([own.money, own.planRates]).toEqual(["budget", undefined]);
+      const admin = (await get(`/api/plans/${plan}`, ADMIN)).body;
+      expect([admin.money, admin.canSeeBudget, admin.planRates]).toEqual(["none", false, undefined]);
+      // Leaving the rate empty goes back to the company's.
+      expect((await req("PUT", `/api/plans/${plan}/people/Uma`, { hoursPerWeek: 20 }, PAY)).status).toBe(200);
+      expect((await get(`/api/plans/${plan}`, PAY)).body.people.Uma.rate).toBe(31.5);
+      expect((await get(`/api/plans/${plan}`, PAY)).body.planRates).toEqual(["Tia"]);
+      // The plan's maker manages budget access and gets the company's departments to choose from.
+      const access = (await get(`/api/plans/${plan}/budget-access`, OWNER)).body;
+      expect(access.canManage).toBe(true);
+      expect(access.departments).toContain("Support");
+      expect((await get(`/api/plans/${plan}/budget-access`, FIN)).body.departments).toContain("Support"); // finance.budgetAccess
+    });
   });
 }

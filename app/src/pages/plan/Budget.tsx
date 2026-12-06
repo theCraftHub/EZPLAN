@@ -36,10 +36,11 @@ export function usePlanBudget(plan: Plan, planId: string, people: Record<string,
 /** True once the plan has anything to put in a budget: a cost, an hourly rate that prices work, or time logged. */
 export const hasBudget = (b: PlanBudget) => b.hasMoney || b.loggedHours > 0;
 
-export function BudgetCard({ b, planId }: { b: PlanBudget; planId: string }) {
+/** `rates`: whether they may set hourly rates (wage access); otherwise costs only. */
+export function BudgetCard({ b, planId, rates = true }: { b: PlanBudget; planId: string; rates?: boolean }) {
   const cur = b.currency;
   if (!hasBudget(b)) {
-    return <p className="m-0 text-sm text-ink-2">No costs yet. Add a planned cost to tasks (in the task, or <code>cost: 1200</code> in the plan file), or set people's hourly rates on the Team page, and the budget shows here.</p>;
+    return <p className="m-0 text-sm text-ink-2">No costs yet. Add a planned cost to tasks (in the task, or <code>cost: 1200</code> in the plan file){rates ? ", or set people's hourly rates on the Team page," : ""} and the budget shows here.</p>;
   }
   const pct = b.planned ? Math.min(100, Math.round((b.actual / b.planned) * 100)) : 0;
   return (
@@ -62,8 +63,8 @@ export function BudgetCard({ b, planId }: { b: PlanBudget; planId: string }) {
 const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 const field = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal disabled:bg-surface-2";
 
-/** In the task sheet: planned and actual cost, and time logged on the task. */
-export function TaskMoney({ task, plan, planId, people, workWeek, canEdit, edit }: { task: Task; plan: Plan; planId: string; people: Record<string, PersonAvailability>; workWeek: WorkWeek; canEdit: boolean; edit: (op: Op) => void }) {
+/** In the task sheet: planned and actual cost, and time logged on the task. `noMoney`: time only, in hours (no budget access). */
+export function TaskMoney({ task, plan, planId, people, workWeek, canEdit, edit, noMoney = false }: { task: Task; plan: Plan; planId: string; people: Record<string, PersonAvailability>; workWeek: WorkWeek; canEdit: boolean; edit: (op: Op) => void; noMoney?: boolean }) {
   const { data, reload } = useTime(planId);
   const [planned, setPlanned] = useState(task.cost?.planned?.toString() ?? "");
   const [actual, setActual] = useState(task.cost?.actual?.toString() ?? "");
@@ -84,13 +85,13 @@ export function TaskMoney({ task, plan, planId, people, workWeek, canEdit, edit 
   };
   if (task.milestone) return null;
   return (
-    <section aria-label="Time and cost" className="flex flex-col gap-3 rounded-xl bg-surface-2 p-3 ring-1 ring-line">
-      <h3 className="m-0 text-[15px] font-bold">Time and cost</h3>
-      <div className="grid grid-cols-2 gap-3">
+    <section aria-label={noMoney ? "Time" : "Time and cost"} className="flex flex-col gap-3 rounded-xl bg-surface-2 p-3 ring-1 ring-line">
+      <h3 className="m-0 text-[15px] font-bold">{noMoney ? "Time" : "Time and cost"}</h3>
+      {!noMoney && <div className="grid grid-cols-2 gap-3">
         <label className="flex flex-col gap-1.5 text-sm font-semibold">Planned cost{cur ? ` (${cur})` : ""}<input inputMode="decimal" value={planned} onChange={(e) => setPlanned(e.target.value)} onBlur={saveCost} disabled={!canEdit} aria-invalid={bad(planned)} placeholder={b?.plannedFrom === "rate" ? `${b.planned} from rate` : "0"} className={field} /></label>
         <label className="flex flex-col gap-1.5 text-sm font-semibold">Actual cost{cur ? ` (${cur})` : ""}<input inputMode="decimal" value={actual} onChange={(e) => setActual(e.target.value)} onBlur={saveCost} disabled={!canEdit} aria-invalid={bad(actual)} placeholder={b?.actualFrom === "rate" ? `${b.actual} from time` : "0"} className={field} /></label>
-      </div>
-      <p className="m-0 text-sm text-ink-2" role="status">{b && b.loggedHours > 0 ? `${b.loggedHours} h logged${b.estimateHours ? ` of ${b.estimateHours} h estimated` : ""}${b.estimateHours && b.loggedHours > b.estimateHours ? " (over the estimate)" : ""}.` : "No time logged yet."}{b?.actual !== null && b?.actual !== undefined ? ` Spent ${money(b.actual, cur)}.` : ""}</p>
+      </div>}
+      <p className="m-0 text-sm text-ink-2" role="status">{b && b.loggedHours > 0 ? `${b.loggedHours} h logged${b.estimateHours ? ` of ${b.estimateHours} h estimated` : ""}${b.estimateHours && b.loggedHours > b.estimateHours ? " (over the estimate)" : ""}.` : "No time logged yet."}{!noMoney && b?.actual !== null && b?.actual !== undefined ? ` Spent ${money(b.actual, cur)}.` : ""}</p>
       {entries.length > 0 && (
         <ul className="m-0 flex list-none flex-col gap-1 p-0 text-sm" aria-label="Time logged">
           {entries.map((e) => (

@@ -14,8 +14,10 @@ import { Button, Card, Notice, PageTitle, Spinner } from "../../ui/kit";
 import { PeopleEditor, ROLE_WORD, usePeopleList } from "../../ui/PeopleEditor";
 import { AuditLog, CommandBar, Domains, Offboarding, Rules } from "./ConsoleMore";
 import { ConsolePlanRequests } from "../PlanRequests";
+import { mayGrantAny, PermissionEditor, Roles } from "./Permissions";
+import { DepartmentRates, RateField, rateText, typedRate } from "./Wages";
 
-const SECTIONS = ["overview", "people", "add", "offboard", "requests", "licenses", "rules", "domains", "audit"] as const;
+const SECTIONS = ["overview", "people", "add", "roles", "offboard", "requests", "licenses", "rules", "domains", "audit"] as const;
 type Section = (typeof SECTIONS)[number];
 const DAY = 86_400_000;
 const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base font-normal";
@@ -53,13 +55,14 @@ export function OrgConsole({ me, orgId, section }: { me: Me; orgId: string; sect
   if (error) return <Notice tone="bad">{error}</Notice>;
   if (!org || !people) return <Spinner label="Loading the admin console" />;
 
-  const titles: Record<Section, string> = { overview: "Overview", people: "People", add: "Add people", offboard: "Offboarding", requests: "Plan requests", licenses: "Licenses", rules: "Rules", domains: "Domains", audit: "Audit log" };
+  const titles: Record<Section, string> = { overview: "Overview", people: "People", add: "Add people", roles: "Roles", offboard: "Offboarding", requests: "Plan requests", licenses: "Licenses", rules: "Rules", domains: "Domains", audit: "Audit log" };
   const managedWs = me.workspaces.filter((w) => w.org_id === org.id && w.role === "manager");
   const groups: { heading: string; items: { to: string; label: string; cur: boolean; badge?: number }[] }[] = [
     { heading: "Manage", items: [
       { to: `/admin/org/${org.id}`, label: "Overview", cur: at === "overview" },
       { to: `/admin/org/${org.id}/people`, label: "People", cur: at === "people", ...(org.stats.invited ? { badge: org.stats.invited } : {}) },
       ...(org.can.people ? [{ to: `/admin/org/${org.id}/add`, label: "Add people", cur: at === "add" }] : []),
+      ...(mayGrantAny(org) ? [{ to: `/admin/org/${org.id}/roles`, label: "Roles", cur: at === "roles" }] : []),
       { to: `/admin/org/${org.id}/offboard`, label: "Offboarding", cur: at === "offboard" },
       ...(org.can.permissions?.includes("plans.approve") ? [{ to: `/admin/org/${org.id}/requests`, label: "Plan requests", cur: at === "requests" }] : []),
     ] },
@@ -115,6 +118,7 @@ export function OrgConsole({ me, orgId, section }: { me: Me; orgId: string; sect
           {at === "overview" && <Overview org={org} people={people.people} reload={reload} />}
           {at === "people" && <People org={org} people={people.people} reclaimable={people.reclaimable} reload={reload} />}
           {at === "add" && <AddPeople org={org} reload={reload} done={() => go(`/admin/org/${org.id}/people`)} />}
+          {at === "roles" && <Roles org={org} />}
           {at === "offboard" && <Offboarding org={org} people={people.people} me={me.user.id} reload={reload} />}
           {at === "requests" && <ConsolePlanRequests orgId={org.id} />}
           {at === "rules" && <Rules org={org} reload={reload} />}
@@ -236,7 +240,10 @@ const ACTIONS: { key: BulkAction; label: string }[] = [
   { key: "cancel", label: "Cancel invite" },
   { key: "deactivate", label: "Deactivate" },
   { key: "reactivate", label: "Reactivate" },
+  { key: "rate", label: "Set hourly rate" },
 ];
+/** The bulk actions this person may use: wages for wage holders, resending for support, the rest for people editors. */
+const actionsFor = (org: OrgDetail) => ACTIONS.filter((a) => (a.key === "rate" ? org.can.wages : a.key === "resend" ? org.can.support : org.can.people));
 const VERB: Record<BulkAction, string> = { role: "Change role", department: "Set department", workspace: "Move", resend: "Resend", cancel: "Cancel invites", deactivate: "Deactivate", reactivate: "Reactivate", rate: "Set hourly rate" };
 
 function LinkList({ links }: { links: { email: string; link: string }[] }) {
@@ -254,17 +261,17 @@ function LinkList({ links }: { links: { email: string; link: string }[] }) {
 }
 
 /** Preview → apply → undo for one action on some people. */
-function BulkRun({ org, action, ids, value, onDone, onCancel }: { org: OrgDetail; action: BulkAction; ids: string[]; value?: string; onDone: (r: BulkResult) => void; onCancel: () => void }) {
+function BulkRun({ org, action, ids, value, rate, onDone, onCancel }: { org: OrgDetail; action: BulkAction; ids: string[]; value?: string; rate?: number | null; onDone: (r: BulkResult) => void; onCancel: () => void }) {
   const [preview, setPreview] = useState<BulkResult | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     setPreview(null);
-    api.bulkPeople(org.id, action, ids, value, true).then(setPreview).catch((e) => setError(msg(e, "Couldn't preview this.")));
-  }, [org.id, action, ids.join(","), value]); // eslint-disable-line react-hooks/exhaustive-deps
+    api.bulkPeople(org.id, action, ids, value, true, rate).then(setPreview).catch((e) => setError(msg(e, "Couldn't preview this.")));
+  }, [org.id, action, ids.join(","), value, rate]); // eslint-disable-line react-hooks/exhaustive-deps
   const apply = async () => {
     setBusy(true);
-    try { onDone(await api.bulkPeople(org.id, action, ids, value, false)); } catch (e) { setError(msg(e, "That didn't work.")); setBusy(false); }
+    try { onDone(await api.bulkPeople(org.id, action, ids, value, false, rate)); } catch (e) { setError(msg(e, "That didn't work.")); setBusy(false); }
   };
   return (
     <section aria-label="Preview" className="flex flex-col gap-3 rounded-2xl bg-surface-2 p-4 ring-1 ring-line">
@@ -322,9 +329,9 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
   const [filter, setFilter] = useState(initial);
   const [role, setRole] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
-  const [action, setAction] = useState<BulkAction>("role");
+  const [action, setAction] = useState<BulkAction>(() => actionsFor(org)[0]?.key ?? "role");
   const [value, setValue] = useState("");
-  const [running, setRunning] = useState<{ action: BulkAction; ids: string[]; value?: string } | null>(null);
+  const [running, setRunning] = useState<{ action: BulkAction; ids: string[]; value?: string; rate?: number | null } | null>(null);
   const [result, setResult] = useState<BulkResult | null>(null);
   const [open, setOpen] = useState<string | null>(() => new URLSearchParams(location.search).get("person"));
   const ws = new Map(org.workspaces.map((w) => [w.id, w.name]));
@@ -358,15 +365,16 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
 
       {result && <Done org={org} result={result} onUndone={() => { setResult(null); void reload(); }} onClose={() => setResult(null)} />}
 
-      {chosen.length > 0 && org.can.support && (
+      {chosen.length > 0 && actionsFor(org).length > 0 && (
         <Card aria-label="Change selected people" className="flex flex-col gap-3">
           <div className="flex flex-wrap items-end gap-2">
             <strong className="mr-auto self-center text-[15px]">{plural(chosen.length, "person", "people")} selected</strong>
-            <label className="flex flex-col gap-1.5 text-sm font-semibold">Change<select aria-label="Change" value={action} onChange={(e) => { setAction(e.target.value as BulkAction); setValue(""); setRunning(null); }} className={input}>{ACTIONS.filter((a) => org.can.people || a.key === "resend").map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}</select></label>
+            <label className="flex flex-col gap-1.5 text-sm font-semibold">Change<select aria-label="Change" value={action} onChange={(e) => { setAction(e.target.value as BulkAction); setValue(""); setRunning(null); }} className={input}>{actionsFor(org).map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}</select></label>
             {action === "role" && <label className="flex flex-col gap-1.5 text-sm font-semibold">New role<select aria-label="New role" value={value} onChange={(e) => setValue(e.target.value)} className={input}><option value="">Choose</option>{(["member", "super_admin", "admin", "finance_admin", "security_admin", "pmo", "dept_admin", "helpdesk", "auditor", "guest"] as OrgRole[]).map((r) => <option key={r} value={r}>{ROLE_WORD[r]}</option>)}</select></label>}
             {action === "department" && <label className="flex flex-col gap-1.5 text-sm font-semibold">Department<input value={value} onChange={(e) => setValue(e.target.value)} list="departments" placeholder="Empty clears it" className={input} /><datalist id="departments">{departments.map((d) => <option key={d} value={d} />)}</datalist></label>}
             {action === "workspace" && <label className="flex flex-col gap-1.5 text-sm font-semibold">Workspace<select aria-label="Workspace" value={value} onChange={(e) => setValue(e.target.value)} className={input}><option value="">Choose</option>{org.workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></label>}
-            <Button disabled={(needsValue && action !== "department" && !value)} onClick={() => setRunning({ action, ids: chosen, ...(needsValue ? { value } : {}) })}>Preview</Button>
+            {action === "rate" && <RateField value={value} onChange={(v) => { setValue(v); setRunning(null); }} />}
+            <Button disabled={(needsValue && action !== "department" && !value) || (action === "rate" && typedRate(value) === "bad")} onClick={() => setRunning({ action, ids: chosen, ...(needsValue ? { value } : {}), ...(action === "rate" ? { rate: typedRate(value) as number | null } : {}) })}>Preview</Button>
           </div>
           {running && <BulkRun org={org} {...running} onDone={(r) => void finish(r)} onCancel={() => setRunning(null)} />}
         </Card>
@@ -378,7 +386,7 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
           <span className="ml-auto text-sm text-muted" role="status">Showing {plural(shown.length, "person", "people")}{shown.length !== people.length ? ` of ${people.length}` : ""}</span>
         </div>
         <table className="hidden w-full border-collapse text-left text-[14px] md:table">
-          <thead><tr className="text-xs text-muted uppercase"><th className="w-10 px-4 py-2" /><th className="px-2 py-2">Name</th><th className="px-2 py-2">Department</th><th className="px-2 py-2">Workspace</th><th className="px-2 py-2">Role</th><th className="px-2 py-2">Last active</th><th className="px-4 py-2">Status</th></tr></thead>
+          <thead><tr className="text-xs text-muted uppercase"><th className="w-10 px-4 py-2" /><th className="px-2 py-2">Name</th><th className="px-2 py-2">Department</th><th className="px-2 py-2">Workspace</th><th className="px-2 py-2">Role</th>{org.can.wages && <th className="px-2 py-2 text-right">Wage</th>}<th className="px-2 py-2">Last active</th><th className="px-4 py-2">Status</th></tr></thead>
           <tbody>
             {shown.map((p) => (
               <tr key={p.id} className={`border-t border-line ${sel.has(p.id) ? "bg-primary-soft/40" : ""}`}>
@@ -387,6 +395,7 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
                 <td className="px-2 py-2">{p.department ?? <span className="text-muted">None</span>}</td>
                 <td className="px-2 py-2">{p.workspaces.map((w) => ws.get(w)).filter(Boolean).join(", ") || <span className="text-muted">{p.role === "owner" || p.role === "admin" ? "All" : "None"}</span>}</td>
                 <td className="px-2 py-2">{ROLE_WORD[p.role]}</td>
+                {org.can.wages && <td className="px-2 py-2 text-right tabular-nums">{rateText(p.hourlyRate)}</td>}
                 <td className="px-2 py-2">{p.kind === "person" ? lastActive(p.lastActiveAt) : "Not joined"}</td>
                 <td className="px-4 py-2"><span className={`rounded-full px-2.5 py-1 text-xs font-bold whitespace-nowrap ${idle.has(p.id) ? "bg-warn-soft text-warn" : STATUS_TONE[p.status]}`}>{idle.has(p.id) ? "Inactive 60+ days" : STATUS_WORD[p.status]}</span></td>
               </tr>
@@ -400,7 +409,7 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                 {p.kind === "person" ? <button className="text-left text-[15px] font-semibold" onClick={() => setOpen(p.id)}>{p.name}</button> : <span className="text-[15px] font-semibold">{p.name}</span>}
                 <span className="truncate text-sm text-ink-2">{p.email}</span>
-                <span className="text-sm text-ink-2">{ROLE_WORD[p.role]}{p.department ? ` · ${p.department}` : ""} · {p.kind === "person" ? lastActive(p.lastActiveAt) : "Not joined"}</span>
+                <span className="text-sm text-ink-2">{ROLE_WORD[p.role]}{p.department ? ` · ${p.department}` : ""} · {p.kind === "person" ? lastActive(p.lastActiveAt) : "Not joined"}{org.can.wages ? ` · Wage ${rateText(p.hourlyRate)}` : ""}</span>
               </span>
               <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${idle.has(p.id) ? "bg-warn-soft text-warn" : STATUS_TONE[p.status]}`}>{idle.has(p.id) ? "Inactive" : STATUS_WORD[p.status]}</span>
             </li>
@@ -408,18 +417,20 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
         </ul>
         {shown.length === 0 && <p className="m-0 p-4 text-sm text-muted">No one matches.</p>}
       </Card>
-      {open && <PersonPanel org={org} userId={open} onClose={() => setOpen(null)} onChanged={(r) => { setOpen(null); void finish(r); }} />}
+      <DepartmentRates org={org} onSaved={() => void reload()} />
+      {open && <PersonPanel org={org} userId={open} onClose={() => setOpen(null)} onChanged={(r) => { setOpen(null); void finish(r); }} reload={reload} />}
     </>
   );
 }
 
-function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; userId: string; onClose: () => void; onChanged: (r: BulkResult) => void }) {
+function PersonPanel({ org, userId, onClose, onChanged, reload }: { org: OrgDetail; userId: string; onClose: () => void; onChanged: (r: BulkResult) => void; reload: () => Promise<void> }) {
   const [d, setD] = useState<Awaited<ReturnType<typeof api.orgPerson>> | null>(null);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [run, setRun] = useState<BulkAction | null>(null);
   const [transfer, setTransfer] = useState<string | null>(null);
-  useEffect(() => { api.orgPerson(org.id, userId).then(setD).catch((e) => setError(msg(e, "Couldn't load this person."))); }, [org.id, userId]);
+  const loadPerson = () => api.orgPerson(org.id, userId).then(setD).catch((e) => setError(msg(e, "Couldn't load this person.")));
+  useEffect(() => { void loadPerson(); }, [org.id, userId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     addEventListener("keydown", esc);
@@ -442,6 +453,7 @@ function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; user
               <dt className="text-ink-2">Role</dt><dd className="m-0">{ROLE_WORD[p.role]}</dd>
               <dt className="text-ink-2">Status</dt><dd className="m-0">{STATUS_WORD[p.status]}</dd>
               <dt className="text-ink-2">Department</dt><dd className="m-0">{p.department ?? "None"}</dd>
+              {org.can.wages && <><dt className="text-ink-2">Wage</dt><dd className="m-0">{p.hourlyRate === null || p.hourlyRate === undefined ? "None" : `${p.hourlyRate.toFixed(2)} an hour`}</dd></>}
               {p.customRole && <><dt className="text-ink-2">Custom role</dt><dd className="m-0">{p.customRole}</dd></>}
               <dt className="text-ink-2">Workspaces</dt><dd className="m-0">{p.workspaces.map((w) => ws.get(w)).filter(Boolean).join(", ") || (ROLE_WORKSPACES[p.role] === "manageAll" ? "All" : "None")}</dd>
               <dt className="text-ink-2">Joined</dt><dd className="m-0">{p.joinedAt ? shortDate(new Date(p.joinedAt).toISOString().slice(0, 10)) : "Not yet"}</dd>
@@ -477,6 +489,7 @@ function PersonPanel({ org, userId, onClose, onChanged }: { org: OrgDetail; user
                   </section>
                 )
             )}
+            {p.kind === "person" && <PermissionEditor org={org} person={p} onSaved={() => { void loadPerson(); void reload(); }} />}
             {d.activity.length > 0 && (
               <section aria-label="Recent activity" className="flex flex-col gap-1">
                 <h3 className="m-0 text-[15px] font-bold">Recent activity</h3>

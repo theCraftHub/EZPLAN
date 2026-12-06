@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { FileUp, Trash2 } from "lucide-react";
-import { parsePeople, ROLE_WORD as SHARED_ROLE_WORD, type ParsedPeople } from "@rakuplan/shared";
+import { MAX_HOURLY_RATE, parsePeople, readAmount, ROLE_WORD as SHARED_ROLE_WORD, type ParsedPeople } from "@rakuplan/shared";
 import { api, ApiError, type OrgDetail, type OrgInviteCheck, type OrgInviteRequest, type OrgRole } from "../lib/api";
 import { plural } from "../lib/format";
 import { Button, Notice } from "./kit";
@@ -74,8 +74,16 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
   return { list, view: { org, rows, checks, seatsLeft, parsed, dirty, busy, error, ready, read, edit, remove, recheck: () => void check(rows) } };
 }
 
+/** A wage typed into a row: a readable hourly amount, or the text as typed (a row problem the server names). */
+const wagePatch = (v: string): Partial<OrgInviteRequest> => {
+  if (!v.trim()) return { hourlyRate: undefined, wageText: undefined };
+  const n = readAmount(v, { hourly: true });
+  return typeof n === "number" && n >= 0 && n <= MAX_HOURLY_RATE ? { hourlyRate: Math.round(n * 100) / 100, wageText: undefined } : { hourlyRate: undefined, wageText: v };
+};
+
 export function PeopleEditor({ view }: { view: ReturnType<typeof usePeopleList>["view"] }) {
   const { org, rows, checks, seatsLeft, parsed, dirty, busy, error, ready, read, edit, remove, recheck } = view;
+  const wages = !!org.can.wages;
   const [text, setText] = useState("");
   const file = useRef<HTMLInputElement>(null);
   return (
@@ -93,23 +101,25 @@ export function PeopleEditor({ view }: { view: ReturnType<typeof usePeopleList>[
       {error && <Notice tone="bad">{error}</Notice>}
       {rows.length > 0 && (
         <div className="flex flex-col gap-2">
-          <p className="m-0 text-[15px] font-semibold" role="status">{busy ? "Checking…" : checks ? `${plural(ready, "person", "people")} ready${checks.length - ready ? `, ${checks.length - ready} to fix` : ""}${seatsLeft !== null ? ` · ${plural(Math.max(0, seatsLeft), "seat")} left after these` : ""}` : ""}</p>
+          <p className="m-0 text-[15px] font-semibold" role="status">{busy ? "Checking…" : checks ? `${plural(ready, "person", "people")} ready${checks.length - ready ? `, ${checks.length - ready} to fix` : ""}${checks.some((c) => c.ok && c.problem) ? `, ${checks.filter((c) => c.ok && c.problem).length} without their wage` : ""}${seatsLeft !== null ? ` · ${plural(Math.max(0, seatsLeft), "seat")} left after these` : ""}` : ""}</p>
           <ul className="m-0 flex list-none flex-col gap-2 p-0" aria-label="People to invite">
             {rows.map((r, i) => {
               const c = !dirty ? checks?.[i] : undefined;
               return (
                 <li key={r.key} className={`flex flex-col gap-2 rounded-xl p-3 ring-1 ${c && !c.ok ? "bg-warn-soft/40 ring-warn/40" : "bg-surface ring-line"}`} aria-label={r.name || r.email}>
-                  <div className="grid gap-2 sm:grid-cols-[1fr_1.3fr_auto_auto]">
+                  <div className={`grid gap-2 ${wages ? "grid-cols-[1fr_auto] sm:grid-cols-[1fr_1.3fr_7rem_auto_auto]" : "sm:grid-cols-[1fr_1.3fr_auto_auto]"}`}>
                     <input aria-label="Name" value={r.name ?? ""} onChange={(e) => edit(r.key, { name: e.target.value })} placeholder="Name" className={`${input} min-w-0`} />
-                    <input aria-label="Email" value={r.email} onChange={(e) => edit(r.key, { email: e.target.value })} className={`${input} min-w-0`} />
+                    <input aria-label="Email" value={r.email} onChange={(e) => edit(r.key, { email: e.target.value })} className={`${input} min-w-0 ${wages ? "col-span-2 sm:col-span-1" : ""}`} />
+                    {wages && <input aria-label="Hourly rate" inputMode="decimal" value={r.wageText ?? (r.hourlyRate !== undefined ? String(r.hourlyRate) : "")} onChange={(e) => edit(r.key, wagePatch(e.target.value))} placeholder="Wage" className={`${input} min-w-0 ${wages ? "col-span-2 sm:col-span-1" : ""}`} />}
                     <select aria-label="Role" value={r.role ?? "member"} onChange={(e) => edit(r.key, { role: e.target.value as OrgRole })} className={input}>{GRANTABLE.map((g) => <option key={g} value={g}>{ROLE_WORD[g]}</option>)}</select>
                     <Button variant="ghost" onClick={() => remove(r.key)} aria-label={`Remove ${r.name || r.email}`}><Trash2 aria-hidden size={18} /></Button>
                   </div>
                   {org.workspaces.length > 1 && (
                     <select aria-label="Workspace" value={r.workspaceId ?? org.workspaces[0]!.id} onChange={(e) => edit(r.key, { workspaceId: e.target.value })} className={`${input} sm:max-w-xs`}>{org.workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select>
                   )}
-                  <span className={`text-sm font-semibold ${c ? (c.ok ? "text-good" : "text-warn") : "text-muted"}`}>
-                    {c ? (c.ok ? `✓ Ready${r.department ? ` · ${r.department}` : ""}` : c.problem) : dirty ? "Changed: check again" : ""}
+                  {/* A row that goes ahead without its wage says so instead of a plain "Ready". */}
+                  <span className={`text-sm font-semibold ${c ? (c.ok && !c.problem ? "text-good" : "text-warn") : "text-muted"}`}>
+                    {c ? (c.ok ? (c.problem ? `Invited without the wage. ${c.problem}` : `✓ Ready${r.department ? ` · ${r.department}` : ""}${typeof c.hourlyRate === "number" ? ` · Wage ${c.hourlyRate.toFixed(2)} an hour` : ""}`) : c.problem) : dirty ? "Changed: check again" : ""}
                   </span>
                 </li>
               );

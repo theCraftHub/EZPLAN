@@ -5,6 +5,7 @@ import { planPeople, type Plan } from "@rakuplan/shared";
 import { api, ROLE_NAME, type Me, type PlanRole, type Sharing } from "../../lib/api";
 import { longDate } from "../../lib/format";
 import { Button, Card, Notice, Spinner } from "../../ui/kit";
+import { BudgetAccess } from "./BudgetAccess";
 
 const ROLE_HELP = { editor: "Editor: updates tasks and the plan", commenter: "Commenter: sees everything and comments, changes nothing", viewer: "Viewer: sees everything, changes nothing" };
 
@@ -113,6 +114,7 @@ export function Share({ planId, plan, me }: { planId: string; plan: Plan; me: Me
       ) : (
         <Card><p className="m-0 text-[15px] text-ink-2">You were invited to this plan, so you can't invite others. Ask the plan's owner.</p></Card>
       )}
+      <BudgetAccess planId={planId} members={data.members} />
     </div>
   );
 }

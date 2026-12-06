@@ -1,5 +1,5 @@
 /** Calls to our own server. Every change is JSON, which the server requires (blocks cross-site forms). */
-import type { AiReview, MasterPart, Op, PermissionKey, PersonAvailability, Plan, PlanCheckResult, ReportText, RoleKey, StatusFacts, SuggestionKind, WageTotals, WorkWeek } from "@rakuplan/shared";
+import type { AiReview, MasterPart, MoneyLevel, Op, PermissionKey, PersonAvailability, Plan, PlanCheckResult, ReportText, RoleKey, StatusFacts, SuggestionKind, WageTotals, WorkWeek } from "@rakuplan/shared";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly body: unknown) {
@@ -138,6 +138,10 @@ export interface PlanDetail {
   canArchive?: boolean;
   /** Sees the plan's money (costs, totals, rates). */
   canSeeBudget?: boolean;
+  /** How much money they get: none; the budget (costs and totals, no rates); or wages too. */
+  money?: MoneyLevel;
+  /** Wage holders on company plans: people whose hourly rate is the plan's own, not the company's. */
+  planRates?: string[];
   /** Budget viewers without wages: the cost worked out from hourly rates, as totals only (no rates are sent). */
   wageTotals?: WageTotals | null;
   plan: Plan;
@@ -260,7 +264,9 @@ export const api = {
   planRequest: (id: string) => call<PlanRequest>(`/api/plan-requests/${encodeURIComponent(id)}`),
   planRequestPreview: (id: string) => call<ImportPreview>(`/api/plan-requests/${encodeURIComponent(id)}/preview`),
   decidePlanRequest: (id: string, decision: "approve" | "deny", reason?: string) => call<{ status: string; planId?: string }>(`/api/plan-requests/${encodeURIComponent(id)}`, { method: "POST", body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }) }),
-  setPerson: (planId: string, name: string, a: PersonAvailability) => call<{ name: string }>(`/api/plans/${encodeURIComponent(planId)}/people/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(a) }),
+  setPerson: (planId: string, name: string, a: PersonAvailability, pinRate = false) => call<{ name: string }>(`/api/plans/${encodeURIComponent(planId)}/people/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(pinRate ? { ...a, pinRate } : a) }),
+  budgetAccess: (planId: string) => call<BudgetAccess>(`/api/plans/${encodeURIComponent(planId)}/budget-access`),
+  setBudgetAccess: (planId: string, users: string[], departments: string[]) => call<BudgetAccess>(`/api/plans/${encodeURIComponent(planId)}/budget-access`, { method: "PUT", body: JSON.stringify({ grants: { users, departments } }) }),
   workWeek: (workspaceId: string, w: WorkWeek, dryRun: boolean) => call<{ workWeek: WorkWeek; saved: boolean; impact: { planId: string; title: string; before: string; after: string }[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/work-week`, { method: "PUT", body: JSON.stringify({ ...w, dryRun }) }),
   update: (planId: string, ops: Op[]) => call<{ version: number; applied: number }>(`/api/plans/${encodeURIComponent(planId)}/update`, { method: "POST", body: JSON.stringify({ ops }) }),
   versions: (planId: string) => call<{ versions: { version: number; reason: string; createdAt: number; by: string; title: string; tasks: number; done: number; plan: Plan }[] }>(`/api/plans/${encodeURIComponent(planId)}/versions`),
@@ -295,7 +301,14 @@ export const api = {
   checkDomain: (id: string, domain: string) => call<{ verified: boolean; reason?: string }>(`/api/orgs/${encodeURIComponent(id)}/domains/${encodeURIComponent(domain)}/check`, { method: "POST", body: "{}" }),
   checkPeople: (id: string, people: OrgInviteRequest[]) => call<{ rows: OrgInviteCheck[]; seatsLeft: number; willInvite: number; skipped: number }>(`/api/orgs/${encodeURIComponent(id)}/invites`, { method: "POST", body: JSON.stringify({ people, dryRun: true }) }),
   orgPeople: (id: string) => call<{ people: OrgPerson[]; reclaimable: string[]; inactiveDays: number }>(`/api/orgs/${encodeURIComponent(id)}/people`),
-  bulkPeople: (id: string, action: BulkAction, ids: string[], value: string | undefined, dryRun: boolean) => call<BulkResult>(`/api/orgs/${encodeURIComponent(id)}/people/bulk`, { method: "POST", body: JSON.stringify({ action, ids, value, dryRun }) }),
+  bulkPeople: (id: string, action: BulkAction, ids: string[], value: string | undefined, dryRun: boolean, rate?: number | null) => call<BulkResult>(`/api/orgs/${encodeURIComponent(id)}/people/bulk`, { method: "POST", body: JSON.stringify({ action, ids, value, dryRun, ...(action === "rate" ? { rate: rate ?? null } : {}) }) }),
+  permissions: (id: string) => call<PermissionCatalog>(`/api/orgs/${encodeURIComponent(id)}/permissions`),
+  setPermissions: (id: string, userId: string, body: { role?: OrgRole; customRole?: string | null; added: PermissionKey[]; removed: PermissionKey[]; dryRun: boolean }) => call<PermissionChange>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}/permissions`, { method: "PUT", body: JSON.stringify(body) }),
+  createRole: (id: string, r: { name: string; permissions: PermissionKey[]; limited: boolean }) => call<CustomRole>(`/api/orgs/${encodeURIComponent(id)}/roles`, { method: "POST", body: JSON.stringify(r) }),
+  updateRole: (id: string, roleId: string, r: { name: string; permissions: PermissionKey[]; limited: boolean; dryRun: boolean }) => call<{ affects: number; name: string; permissions: PermissionKey[]; limited: boolean; changes: { added: PermissionKey[]; removed: PermissionKey[] } }>(`/api/orgs/${encodeURIComponent(id)}/roles/${encodeURIComponent(roleId)}`, { method: "PUT", body: JSON.stringify(r) }),
+  deleteRole: (id: string, roleId: string, dryRun: boolean) => call<{ affects: number }>(`/api/orgs/${encodeURIComponent(id)}/roles/${encodeURIComponent(roleId)}${dryRun ? "?dryRun=1" : ""}`, { method: "DELETE" }),
+  departments: (id: string) => call<{ departments: Department[] }>(`/api/orgs/${encodeURIComponent(id)}/departments`),
+  setDepartmentRates: (id: string, departments: { name: string; hourlyRate: number | null }[]) => call<{ departments: Department[] }>(`/api/orgs/${encodeURIComponent(id)}/departments`, { method: "PUT", body: JSON.stringify({ departments }) }),
   undoBulk: (id: string, batch: string) => call<{ ok: true; restored: number }>(`/api/orgs/${encodeURIComponent(id)}/undo/${encodeURIComponent(batch)}`, { method: "POST", body: "{}" }),
   orgPerson: (id: string, userId: string) => call<{ person: OrgPerson; plans: { id: string; title: string }[]; sessions: number; activity: { at: number; actor: string; action: string; target: string }[] }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}`),
   transferOwnership: (id: string, userId: string, dryRun: boolean) => call<{ from: { id: string; name: string }; to: { id: string; name: string } }>(`/api/orgs/${encodeURIComponent(id)}/transfer`, { method: "POST", body: JSON.stringify({ userId, dryRun }) }),
@@ -413,3 +426,23 @@ export interface OffboardSummary {
   recipients: { id: string; name: string }[];
 }
 export interface TimeLog { id: string; taskId: string; person: string; date: string; minutes: number; note: string | null; mine: boolean }
+
+/** Who can see a plan's budget: always (plan managers and, by name, people who see every company budget), plus people and departments added. */
+export interface BudgetAccess {
+  canManage: boolean;
+  grants: { users: { id: string; name: string }[]; departments: string[] };
+  always: string[];
+  /** Company plans, for people who manage the list: the company's departments to choose from. */
+  departments?: string[];
+}
+export interface CustomRole { id: string; name: string; permissions: PermissionKey[]; limited: boolean; people: number }
+export interface PermissionCatalog {
+  groups: string[];
+  catalog: { key: PermissionKey; group: string; name: string; management: boolean; grantable: boolean }[];
+  roles: { key: OrgRole; name: string; defaults: PermissionKey[]; limitedToDepartment: boolean }[];
+  customRoles: CustomRole[];
+  mine: PermissionKey[];
+}
+export interface PermissionChange { role: OrgRole; customRole: { id: string; name: string } | null; permissions: PermissionKey[]; changes: { added: PermissionKey[]; removed: PermissionKey[] } }
+/** A department with how many active people; its default hourly rate only for wage holders. */
+export interface Department { name: string; people: number; hourlyRate?: number | null }
