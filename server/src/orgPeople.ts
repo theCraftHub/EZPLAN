@@ -26,8 +26,9 @@ export interface PersonEntry {
   name: string;
   email: string;
   role: OrgRole;
-  /** A custom role in place of the role's defaults (its name), if any. */
+  /** A custom role in place of the role's defaults (its name and id), if any. */
   customRole: string | null;
+  customRoleId: string | null;
   /** Permissions added to or removed from their defaults. */
   added: string[];
   removed: string[];
@@ -43,7 +44,7 @@ export interface PersonEntry {
   hourlyRate?: number | null;
 }
 
-type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; added: string; removed: string; custom_name: string | null; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null; hourly_rate: number | null };
+type MemberRow = { user_id: string; name: string; email: string; role: OrgRole; added: string; removed: string; custom_name: string | null; custom_role: string | null; status: "active" | "deactivated"; department: string | null; workspaces: string; source: string; joined_at: number; last_active_at: number | null; deactivated_at: number | null; hourly_rate: number | null };
 type InviteRow = { id: string; email: string; name: string | null; role: OrgRole; added: string; department: string | null; workspace_id: string | null; created_at: number; expires_at: number; revoked_at: number | null; hourly_rate: number | null };
 
 const list = (json: string | null | undefined): string[] => { try { const v = JSON.parse(json || "[]") as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };
@@ -54,7 +55,7 @@ export async function peopleOf(db: Db, orgId: string, now: number, o: { rates?: 
   const joined = new Set(members.filter((m) => m.status === "active").map((m) => m.email.toLowerCase()));
   const invites = await db.all<InviteRow>(`SELECT * FROM org_invites WHERE org_id = ? AND accepted_by IS NULL AND revoked_at IS NULL ORDER BY created_at`, [orgId]);
   const out: PersonEntry[] = members.map((m) => ({
-    id: m.user_id, kind: "person", name: m.name, email: m.email, role: m.role, customRole: m.custom_name, added: list(m.added), removed: list(m.removed), status: m.status,
+    id: m.user_id, kind: "person", name: m.name, email: m.email, role: m.role, customRole: m.custom_name, customRoleId: m.custom_name ? m.custom_role : null, added: list(m.added), removed: list(m.removed), status: m.status,
     department: m.department, workspaces: JSON.parse(m.workspaces) as string[], source: m.source,
     joinedAt: Number(m.joined_at), lastActiveAt: m.last_active_at === null ? null : Number(m.last_active_at),
     seat: m.status === "active" && usesSeat(m.role),
@@ -67,7 +68,7 @@ export async function peopleOf(db: Db, orgId: string, now: number, o: { rates?: 
     seenInvite.add(email);
     const live = Number(i.expires_at) > now;
     out.push({
-      id: `invite:${i.id}`, kind: "invite", name: i.name ?? i.email, email: i.email, role: i.role, customRole: null, added: list(i.added), removed: [], status: live ? "invited" : "expired",
+      id: `invite:${i.id}`, kind: "invite", name: i.name ?? i.email, email: i.email, role: i.role, customRole: null, customRoleId: null, added: list(i.added), removed: [], status: live ? "invited" : "expired",
       department: i.department, workspaces: i.workspace_id ? [i.workspace_id] : [], source: "invite",
       joinedAt: null, lastActiveAt: null, seat: live && usesSeat(i.role),
       ...(o.rates ? { hourlyRate: storedRate(i.hourly_rate) } : {}),
@@ -460,7 +461,10 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
       ? (await db.all<{ at: number; actor_name: string; action: string; target: string; detail: string }>(`SELECT at, actor_name, action, target, detail FROM audit_log WHERE org_id = ? AND (actor_id = ? OR lower(target) = ? OR lower(detail) LIKE ?) ORDER BY seq DESC LIMIT 20`, [x.org.id, person.id, person.email.toLowerCase(), `%${person.email.toLowerCase()}%`]))
         .map((r) => ({ at: Number(r.at), actor: r.actor_name, action: r.action, target: r.target }))
       : [];
-    return c.json({ person, plans, sessions, activity });
+    // Whether the viewer may change this person's permissions at all, and if not why (the panel shows it).
+    const held = (await everyonesPermissions(db, x.org.id, true)).find((m) => m.userId === person.id);
+    const cannot = held ? actOnProblem(x.p, "people.edit", held) : "That person isn't in this company.";
+    return c.json({ person, plans, sessions, activity, edit: { ok: !cannot, reason: cannot } });
   });
 
   // Sign out everywhere: ends every session of that account (Helpdesk can do this).

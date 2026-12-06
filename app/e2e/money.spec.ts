@@ -77,11 +77,20 @@ test("permissions: an Admin adds a plan permission but can't give Finance; the O
   const ivan = pages[0]!;
 
   // Ivan (Admin) gives Mei "Approve or deny plan requests"; Finance is shown but not his to give.
+  // He can't change the Owner at all: the panel says why and offers nothing.
+  const owner = await openPerson(ivan, org.id, "Dana Reyes");
+  await expect(owner.getByRole("region", { name: "Permissions" })).toContainText("You can't change their permissions. Only an Owner can change an Owner.");
+  await expect(owner.getByRole("switch")).toHaveCount(0);
+  await shot(ivan, "0-person-locked");
+  await owner.getByRole("button", { name: "Close" }).click();
   const panel = await openPerson(ivan, org.id, "Mei Chen");
   const perms = panel.getByRole("region", { name: "Permissions" });
   await expect(perms.getByRole("group", { name: "Plans" }).getByText("From role").first()).toBeVisible();
   await expect(perms.getByRole("switch", { name: "See and set wages and department rates" })).toHaveCount(0);
-  await expect(perms.getByRole("group", { name: "Finance" })).toContainText("Only people who can grant any permission give this.");
+  await expect(perms.getByRole("group", { name: "Finance" })).toContainText("Only people who can give any permission can give this.");
+  // Roles he can't give are in the picker but can't be chosen.
+  await expect(perms.getByRole("option", { name: "Finance admin (you can't give this)" })).toHaveAttribute("disabled", "");
+  await expect(perms.getByRole("option", { name: "Member", exact: true })).not.toHaveAttribute("disabled");
   await perms.getByRole("switch", { name: "Approve or deny plan requests" }).check();
   await perms.getByRole("button", { name: "Preview changes" }).click();
   await expect(perms.getByRole("status", { name: "Preview of the change" })).toContainText("Gives: “Approve or deny plan requests”");
@@ -303,8 +312,12 @@ test("wages: the Owner takes wage access, invites from a CSV with wages, sets ho
   // Mei, given the budget by name, sees the totals but no rates.
   await dana.goto(`/p/${id}/share`);
   const who = dana.getByRole("region", { name: "Who can see the budget" });
-  await who.getByLabel("Add someone on the plan").selectOption({ label: "Mei Chen" });
-  await who.getByRole("button", { name: "Add person" }).click();
+  const search = who.getByRole("combobox", { name: "Add someone on the plan" });
+  await search.fill("mei");
+  await expect(who.getByRole("listbox", { name: "People on the plan" }).getByRole("option")).toHaveCount(1);
+  await shot(dana, "4b-share-search");
+  await search.press("Enter");
+  await expect(who.getByRole("region", { name: "People added" })).toContainText("Mei Chen");
   await who.getByRole("button", { name: "Save who can see the budget" }).click();
   await expect(who.getByRole("status")).toHaveText("Saved.");
   await overview(mei, id);
@@ -314,4 +327,39 @@ test("wages: the Owner takes wage access, invites from a CSV with wages, sets ho
   expect(await (await mei.request.get(`/api/plans/${id}`)).text()).not.toMatch(/"rate"/);
   const hers = await personSheet(mei, id, "Ivan");
   await expect(hers.getByText(/Hourly rate|Use this rate/)).toHaveCount(0);
+});
+
+test("a Department admin: someone outside their department is locked with the reason; inside it, only department-scoped switches and roles they can give", async ({ page: dana, browser }, info) => {
+  const shot = async (p: Page, name: string) => { if (process.env.SHOTS) await p.screenshot({ path: `e2e/.results/shots/${info.project.name}-money-${name}.png`, fullPage: true }); };
+  const tag = `${info.project.name}${Date.now() % 100000}`;
+  await signIn(dana, "Dana Reyes");
+  const org = (await (await dana.request.post("/api/orgs", { data: { name: `Yew ${tag}`, people: 10 } })).json()) as { id: string; workspaceId: string };
+  const yard = ((await (await dana.request.post(`/api/orgs/${org.id}/workspaces`, { data: { name: "Yard" } })).json()) as { id: string }).id;
+  const sent = (await (await dana.request.post(`/api/orgs/${org.id}/invites`, { data: { people: [
+    { email: EMAIL["Ivan Petrov"], name: "Ivan Petrov", role: "dept_admin", workspaceId: org.workspaceId },
+    { email: EMAIL["Mei Chen"], name: "Mei Chen", workspaceId: yard },
+  ] } })).json()) as { invited: { link: string }[] };
+  const pages: Page[] = [];
+  for (const [i, who] of (["Ivan Petrov", "Mei Chen"] as const).entries()) {
+    const p = await as(browser, dana, who);
+    expect((await p.request.post(`/api/join/${sent.invited[i]!.link.split("/join/")[1]}/accept`, { data: {} })).status()).toBe(200);
+    pages.push(p);
+  }
+  const ivan = pages[0]!;
+  // Mei works in Yard, outside Ivan's department: read-only, with the server's reason.
+  let panel = await openPerson(ivan, org.id, "Mei Chen");
+  await expect(panel.getByRole("region", { name: "Permissions" })).toContainText("Outside your department's workspaces.");
+  await expect(panel.getByRole("switch")).toHaveCount(0);
+  await expect(panel.getByLabel("Role", { exact: true })).toBeDisabled();
+  await shot(ivan, "10-dept-locked");
+  // Moved into his department: department-scoped switches only, and only roles he can give.
+  const meiId = ((await (await dana.request.get(`/api/orgs/${org.id}/people`)).json()) as { people: { id: string; name: string }[] }).people.find((p) => p.name === "Mei Chen")!.id;
+  expect((await dana.request.post(`/api/orgs/${org.id}/people/bulk`, { data: { action: "workspace", ids: [meiId], value: org.workspaceId } })).status()).toBe(200);
+  panel = await openPerson(ivan, org.id, "Mei Chen");
+  const perms = panel.getByRole("region", { name: "Permissions" });
+  await expect(perms.getByRole("switch", { name: "Create master plans" })).toBeVisible();
+  await expect(perms.getByRole("switch", { name: "Read the audit log" })).toHaveCount(0);
+  await expect(perms.getByRole("switch", { name: "See every company budget" })).toHaveCount(0);
+  await expect(perms.getByRole("option", { name: "Admin (you can't give this)", exact: true })).toHaveAttribute("disabled", "");
+  await expect(perms.getByRole("option", { name: "Guest", exact: true })).not.toHaveAttribute("disabled");
 });

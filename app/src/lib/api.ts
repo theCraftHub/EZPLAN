@@ -310,7 +310,7 @@ export const api = {
   departments: (id: string) => call<{ departments: Department[] }>(`/api/orgs/${encodeURIComponent(id)}/departments`),
   setDepartmentRates: (id: string, departments: { name: string; hourlyRate: number | null }[]) => call<{ departments: Department[] }>(`/api/orgs/${encodeURIComponent(id)}/departments`, { method: "PUT", body: JSON.stringify({ departments }) }),
   undoBulk: (id: string, batch: string) => call<{ ok: true; restored: number }>(`/api/orgs/${encodeURIComponent(id)}/undo/${encodeURIComponent(batch)}`, { method: "POST", body: "{}" }),
-  orgPerson: (id: string, userId: string) => call<{ person: OrgPerson; plans: { id: string; title: string }[]; sessions: number; activity: { at: number; actor: string; action: string; target: string }[] }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}`),
+  orgPerson: (id: string, userId: string) => call<{ person: OrgPerson; plans: { id: string; title: string }[]; sessions: number; activity: { at: number; actor: string; action: string; target: string }[]; edit?: { ok: boolean; reason: string | null } }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}`),
   transferOwnership: (id: string, userId: string, dryRun: boolean) => call<{ from: { id: string; name: string }; to: { id: string; name: string } }>(`/api/orgs/${encodeURIComponent(id)}/transfer`, { method: "POST", body: JSON.stringify({ userId, dryRun }) }),
   signOutPerson: (id: string, userId: string) => call<{ ended: number }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}/signout`, { method: "POST", body: "{}" }),
   addWorkspace: (id: string, name: string) => call<{ id: string; name: string }>(`/api/orgs/${encodeURIComponent(id)}/workspaces`, { method: "POST", body: JSON.stringify({ name }) }),
@@ -404,7 +404,7 @@ export interface OrgDetail {
 export interface OrgPerson {
   id: string; kind: "person" | "invite"; name: string; email: string; role: OrgRole;
   /** A custom role in place of the role's defaults (its name), and permissions added or removed. */
-  customRole?: string | null; added?: string[]; removed?: string[];
+  customRole?: string | null; customRoleId?: string | null; added?: string[]; removed?: string[];
   status: "active" | "invited" | "expired" | "deactivated";
   department: string | null; workspaces: string[]; source: string;
   joinedAt: number | null; lastActiveAt: number | null; seat: boolean;
@@ -442,6 +442,8 @@ export interface PermissionCatalog {
   roles: { key: OrgRole; name: string; defaults: PermissionKey[]; limitedToDepartment: boolean }[];
   customRoles: CustomRole[];
   mine: PermissionKey[];
+  /** The viewer gives only access limited to their department. */
+  limited?: boolean;
 }
 export interface PermissionChange { role: OrgRole; customRole: { id: string; name: string } | null; permissions: PermissionKey[]; changes: { added: PermissionKey[]; removed: PermissionKey[] } }
 /** A department with how many active people; its default hourly rate only for wage holders. */

@@ -489,7 +489,7 @@ function PersonPanel({ org, userId, onClose, onChanged, reload }: { org: OrgDeta
                   </section>
                 )
             )}
-            {p.kind === "person" && <PermissionEditor org={org} person={p} onSaved={() => { void loadPerson(); void reload(); }} />}
+            {p.kind === "person" && <PermissionEditor org={org} person={p} access={d.edit ?? { ok: false, reason: null }} onSaved={() => { void loadPerson(); void reload(); }} />}
             {d.activity.length > 0 && (
               <section aria-label="Recent activity" className="flex flex-col gap-1">
                 <h3 className="m-0 text-[15px] font-bold">Recent activity</h3>

@@ -153,6 +153,22 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect((await perms("u-py", { customRole: null }, OWNER)).status).toBe(200);
     });
 
+    it("the person panel learns whether the viewer may change someone (and why not), their custom role by id, and whether the viewer is department-limited", async () => {
+      const panel = async (userId: string, by: string) => (await get(`/api/orgs/${org}/people/${userId}`, by)).body;
+      expect((await panel("u-pm", DEPT)).edit).toEqual({ ok: true, reason: null });
+      expect((await panel("u-py", DEPT)).edit).toEqual({ ok: false, reason: "Outside your department's workspaces." });
+      expect((await panel("u-ps", ADMIN)).edit).toEqual({ ok: false, reason: "They hold permissions you can't give." });
+      expect((await panel("u-po", ADMIN)).edit).toEqual({ ok: false, reason: "Only an Owner can change an Owner." });
+      expect((await panel("u-pm", OWNER)).edit.ok).toBe(true);
+      expect([(await get(`/api/orgs/${org}/permissions`, DEPT)).body.limited, (await get(`/api/orgs/${org}/permissions`, ADMIN)).body.limited]).toEqual([true, false]);
+      const role = (await req("POST", `/api/orgs/${org}/roles`, { name: "Panel role", permissions: ["plans.approve"] }, OWNER)).body.id as string;
+      expect((await perms("u-pm", { customRole: role }, OWNER)).status).toBe(200);
+      expect((await panel("u-pm", OWNER)).person).toMatchObject({ customRole: "Panel role", customRoleId: role });
+      expect((await perms("u-pm", { customRole: null }, OWNER)).status).toBe(200);
+      expect((await req("DELETE", `/api/orgs/${org}/roles/${role}`, undefined, OWNER)).status).toBe(200);
+      expect((await panel("u-pm", OWNER)).person.customRoleId).toBeNull();
+    });
+
     it("invites carry extra permissions, within what the inviter may grant", async () => {
       const byAdmin = await req("POST", `/api/orgs/${org}/invites`, { people: [{ email: "fin@perm.test", role: "member", added: ["finance.time"] }, { email: "fa@perm.test", role: "finance_admin" }], dryRun: true }, ADMIN);
       expect(byAdmin.body.rows.map((r: { problem?: string }) => r.problem)).toEqual(['You can\'t give "See and export everyone\'s logged time (hours)".', "You can't make someone Finance admin."]);

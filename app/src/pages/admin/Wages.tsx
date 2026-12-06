@@ -26,10 +26,12 @@ export const rateText = (r: number | null | undefined) => (r === null || r === u
 export function RateField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const bad = typedRate(value) === "bad";
   return (
-    <label className="flex flex-col gap-1.5 text-sm font-semibold">Hourly rate
-      <input inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} placeholder="Empty clears it" aria-invalid={bad} className={`${input} w-40`} />
-      {bad && <span className="font-normal text-bad">Enter an amount from 0 to 100,000.</span>}
-    </label>
+    <div className="flex flex-col gap-1.5">
+      <label className="flex flex-col gap-1.5 text-sm font-semibold">Hourly rate
+        <input inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} placeholder="Empty clears it" aria-invalid={bad} aria-describedby={bad ? "bulk-rate-error" : undefined} className={`${input} w-40`} />
+      </label>
+      {bad && <span id="bulk-rate-error" className="text-sm text-bad">Enter an amount from 0 to 100,000.</span>}
+    </div>
   );
 }
 
@@ -40,7 +42,11 @@ export function DepartmentRates({ org, onSaved }: { org: OrgDetail; onSaved: () 
   const [saved, setSaved] = useState("");
   const [busy, setBusy] = useState(false);
   const take = (d: Department[]) => { setList(d); setTyped(Object.fromEntries(d.map((x) => [x.name, x.hourlyRate === null || x.hourlyRate === undefined ? "" : String(x.hourlyRate)]))); };
-  useEffect(() => { api.departments(org.id).then((r) => take(r.departments)).catch((e) => setError(e instanceof ApiError ? e.message : "Couldn't load departments.")); }, [org.id]);
+  // Only wage holders load it; it loads again when wage access arrives (for example given to yourself).
+  useEffect(() => {
+    if (!org.can.wages) { setList(null); return; }
+    api.departments(org.id).then((r) => take(r.departments)).catch((e) => setError(e instanceof ApiError ? e.message : "Couldn't load departments."));
+  }, [org.id, org.can.wages]);
   if (!org.can.wages) return null;
   const changes = (list ?? []).filter((d) => { const t = typedRate(typed[d.name] ?? ""); return t !== "bad" && t !== (d.hourlyRate ?? null); });
   const bad = (list ?? []).some((d) => typedRate(typed[d.name] ?? "") === "bad");

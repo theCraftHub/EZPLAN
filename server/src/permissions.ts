@@ -240,6 +240,8 @@ export function registerPermissionRoutes(app: Hono<{ Variables: { user: User } }
       roles: ROLE_KEYS.map((k) => ({ key: k, name: ROLE_WORD[k], defaults: ROLE_DEFAULTS[k], limitedToDepartment: !!ROLE_LIMITS[k]?.department })),
       customRoles: await customRoles(x.org.id),
       mine: [...x.p.set],
+      // A department-limited viewer gives only department-limited access (people in their department).
+      limited: x.p.limitedToDepartment,
     });
   });
 

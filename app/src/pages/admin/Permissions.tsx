@@ -5,9 +5,9 @@
  * saving) and the Roles page (built-in roles' defaults, custom roles made, changed and removed with
  * an "affects N people" preview). The server checks every rule again.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
-import { effectivePermissions, type PermissionKey } from "@rakuplan/shared";
+import { BASELINE_PERMISSIONS, BASELINE_ROLES, DEPARTMENT_SCOPED, effectivePermissions, mayGrant, type PermissionKey } from "@rakuplan/shared";
 import { api, ApiError, type CustomRole, type OrgDetail, type OrgPerson, type OrgRole, type PermissionCatalog, type PermissionChange } from "../../lib/api";
 import { plural } from "../../lib/format";
 import { Button, Card, Notice, Spinner } from "../../ui/kit";
@@ -18,15 +18,22 @@ const input = "min-h-11 rounded-xl border border-line bg-surface px-3 text-base 
 /** Whether this person may give or take away permissions at all (and so sees the Roles page). */
 export const mayGrantAny = (org: OrgDetail) => !!org.can.permissions?.some((k) => k === "grant.any" || k === "grant.management");
 
-/** Why the viewer can't change this permission for this person, or null when they can. */
-function lockReason(cat: PermissionCatalog, p: PermissionCatalog["catalog"][number], target: { role: OrgRole }, mine: ReadonlySet<PermissionKey>): string | null {
+const GLOBAL_ONLY = "Only people who can give any permission can give this.";
+const notYours = (p: { key: PermissionKey; group: string }) => (p.group === "Finance" || p.key.startsWith("grant.") ? GLOBAL_ONLY : "You can only give permissions you hold.");
+/** Department-limited viewers give only department-scoped (or baseline) permissions. */
+const withinLimit = (k: PermissionKey, limited: boolean) => !limited || DEPARTMENT_SCOPED.has(k) || BASELINE_PERMISSIONS.has(k);
+
+/**
+ * Why the viewer can't change this permission for this person, or null when they can. `role`: the
+ * role chosen in the form (a Guest made a Member can be given more before saving). Whether the
+ * viewer may act on the person at all comes from the server (department, someone more powerful).
+ */
+function lockReason(p: PermissionCatalog["catalog"][number], role: OrgRole, limited: boolean): string | null {
   if (p.key === "own") return "Moves to someone else only by transfer.";
-  if (target.role === "owner" && !mine.has("own")) return "Only the Owner changes the Owner's permissions.";
-  if (target.role === "owner" && p.key === "grant.any") return "The Owner always keeps this.";
-  if (target.role === "guest") return "Guests can't be given permissions.";
-  if (!mine.has("people.edit") && !mine.has("grant.any")) return "Your role can't change permissions.";
-  if (!p.grantable) return p.group === "Finance" || p.key.startsWith("grant.") ? "Only people who can grant any permission give this." : "You can only give permissions you hold.";
-  void cat;
+  if (role === "owner" && p.key === "grant.any") return "The Owner always keeps this.";
+  if (role === "guest") return "Guests can't be given permissions.";
+  if (!p.grantable) return notYours(p);
+  if (!withinLimit(p.key, limited)) return "You can only give access limited to your department.";
   return null;
 }
 
@@ -46,18 +53,20 @@ function ChangesText({ cat, changes, empty }: { cat: PermissionCatalog; changes:
 
 // ---------------------------------------------------------------- one person's permissions
 
-export function PermissionEditor({ org, person, onSaved }: { org: OrgDetail; person: OrgPerson; onSaved: () => void }) {
+export function PermissionEditor({ org, person, access, onSaved }: { org: OrgDetail; person: OrgPerson; access: { ok: boolean; reason: string | null }; onSaved: () => void }) {
   const [cat, setCat] = useState<PermissionCatalog | null>(null);
   const [error, setError] = useState("");
   useEffect(() => { api.permissions(org.id).then(setCat).catch((e) => setError(msg(e, "Couldn't load permissions."))); }, [org.id]);
   if (error) return <Notice tone="bad">{error}</Notice>;
   if (!cat) return <Spinner label="Loading permissions" />;
-  return <Editor key={person.id} org={org} cat={cat} person={person} onSaved={onSaved} />;
+  return <Editor key={person.id} org={org} cat={cat} person={person} access={access} onSaved={onSaved} />;
 }
 
-function Editor({ org, cat, person, onSaved }: { org: OrgDetail; cat: PermissionCatalog; person: OrgPerson; onSaved: () => void }) {
+function Editor({ org, cat, person, access, onSaved }: { org: OrgDetail; cat: PermissionCatalog; person: OrgPerson; access: { ok: boolean; reason: string | null }; onSaved: () => void }) {
   const mine = useMemo(() => new Set(cat.mine), [cat.mine]);
-  const startCustom = cat.customRoles.find((r) => r.name === person.customRole)?.id ?? null;
+  const limited = !!cat.limited;
+  const startCustom = person.customRoleId ?? null;
+  const savedNote = useRef<HTMLParagraphElement>(null);
   const [role, setRole] = useState<OrgRole>(person.role);
   const [custom, setCustom] = useState<string | null>(startCustom);
   const [added, setAdded] = useState<Set<PermissionKey>>(() => new Set((person.added ?? []) as PermissionKey[]));
@@ -69,8 +78,11 @@ function Editor({ org, cat, person, onSaved }: { org: OrgDetail; cat: Permission
   const customRole = cat.customRoles.find((r) => r.id === custom) ?? null;
   const base = new Set(customRole ? customRole.permissions : cat.roles.find((r) => r.key === role)?.defaults ?? []);
   const held = effectivePermissions({ role, added: [...added], removed: [...removed], custom: customRole });
-  const ownerLocked = person.role === "owner" && !mine.has("own");
-  const canEdit = (mine.has("people.edit") || mine.has("grant.any")) && !ownerLocked;
+  // The server says whether the viewer may change this person at all (and why not).
+  const canEdit = access.ok;
+  /** Roles the viewer may give: the baseline ones, or ones made only of permissions they may give. */
+  const mayGive = (perms: readonly PermissionKey[], roleLimited: boolean) => perms.every((k) => mayGrant(mine, k) && withinLimit(k, limited)) && (!limited || roleLimited);
+  useEffect(() => { if (done) savedNote.current?.focus(); }, [done]);
   const dirty = role !== person.role || custom !== startCustom || [...added].sort().join() !== [...(person.added ?? [])].sort().join() || [...removed].sort().join() !== [...(person.removed ?? [])].sort().join();
   const from = customRole ? `From ${customRole.name}` : "From role";
 
@@ -97,15 +109,21 @@ function Editor({ org, cat, person, onSaved }: { org: OrgDetail; cat: Permission
   return (
     <section aria-label="Permissions" className="flex flex-col gap-3">
       <h3 className="m-0 text-[17px] font-bold">Permissions</h3>
-      {ownerLocked ? <p className="m-0 text-sm text-ink-2">Only the Owner changes the Owner's permissions.</p> : !canEdit && <p className="m-0 text-sm text-ink-2">Your role can't change permissions. This is what they have.</p>}
+      {!canEdit && <p className="m-0 rounded-xl bg-surface-2 p-3 text-sm text-ink-2 ring-1 ring-line"><strong>You can't change their permissions.</strong> {access.reason ?? ""} This is what they have.</p>}
       <label className="flex flex-col gap-1.5 text-sm font-semibold">Role
         <select aria-label="Role" value={custom ? `custom:${custom}` : `role:${role}`} disabled={!canEdit || person.role === "owner"} onChange={(e) => pick(e.target.value)} className={input}>
           <optgroup label="Built-in roles">
-            {cat.roles.filter((r) => r.key !== "owner" || person.role === "owner").map((r) => <option key={r.key} value={`role:${r.key}`}>{r.name}</option>)}
+            {cat.roles.filter((r) => r.key !== "owner" || person.role === "owner").map((r) => {
+              const ok = r.key === person.role || BASELINE_ROLES.includes(r.key) || mayGive(r.defaults, false);
+              return <option key={r.key} value={`role:${r.key}`} disabled={!ok}>{r.name}{ok ? "" : " (you can't give this)"}</option>;
+            })}
           </optgroup>
           {cat.customRoles.length > 0 && (
             <optgroup label="Custom roles">
-              {cat.customRoles.map((r) => <option key={r.id} value={`custom:${r.id}`}>{r.name}{r.limited ? " (their department)" : ""}</option>)}
+              {cat.customRoles.map((r) => {
+                const ok = r.id === startCustom || mayGive(r.permissions, r.limited);
+                return <option key={r.id} value={`custom:${r.id}`} disabled={!ok}>{r.name}{r.limited ? " (their department)" : ""}{ok ? "" : " (you can't give this)"}</option>;
+              })}
             </optgroup>
           )}
         </select>
@@ -119,17 +137,25 @@ function Editor({ org, cat, person, onSaved }: { org: OrgDetail; cat: Permission
             {perms.map((p) => {
               const on = held.has(p.key);
               const state = on ? (added.has(p.key) ? "Added" : base.has(p.key) || p.key === "own" || p.key === "grant.any" ? from : "") : removed.has(p.key) ? "Removed" : "";
-              const lock = canEdit ? lockReason(cat, p, { role: person.role }, mine) : null;
-              return (
-                <div key={p.key} className="flex min-h-11 items-center gap-3 border-t border-line px-3 py-1.5 first-of-type:border-t-0">
+              const lock = canEdit ? lockReason(p, role, limited) : null;
+              const editable = canEdit && !lock;
+              const chip = state && <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${state === "Added" ? "bg-good-soft text-good" : state === "Removed" ? "bg-warn-soft text-warn" : "bg-surface-2 text-ink-2 ring-1 ring-line"}`}>{state}</span>;
+              const row = "flex min-h-11 items-center gap-3 border-t border-line px-3 py-1.5 first-of-type:border-t-0";
+              // An editable row is one label: the whole row toggles the switch (a 44px target).
+              return editable ? (
+                <label key={p.key} className={`${row} cursor-pointer hover:bg-surface-2`}>
+                  <span id={`perm-${p.key}`} className={`min-w-0 flex-1 text-[14px] ${on ? "font-semibold" : "text-ink-2"}`}>{p.name}</span>
+                  {chip}
+                  <input type="checkbox" role="switch" aria-checked={on} aria-labelledby={`perm-${p.key}`} checked={on} onChange={(e) => toggle(p.key, e.target.checked)} className="h-6 w-6 shrink-0" />
+                </label>
+              ) : (
+                <div key={p.key} className={row}>
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span id={`perm-${p.key}`} className={`text-[14px] ${on ? "font-semibold" : "text-ink-2"}`}>{p.name}</span>
+                    <span className={`text-[14px] ${on ? "font-semibold" : "text-ink-2"}`}>{p.name}</span>
                     {lock && p.key !== "own" && <span className="text-xs text-muted">{lock}</span>}
                   </span>
-                  {state && <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-bold ${state === "Added" ? "bg-good-soft text-good" : state === "Removed" ? "bg-warn-soft text-warn" : "bg-surface-2 text-ink-2 ring-1 ring-line"}`}>{state}</span>}
-                  {!lock && canEdit
-                    ? <input type="checkbox" role="switch" aria-checked={on} aria-labelledby={`perm-${p.key}`} checked={on} onChange={(e) => toggle(p.key, e.target.checked)} className="h-6 w-6 shrink-0" />
-                    : <span className="sr-only">{on ? "Has it" : "Doesn't have it"}</span>}
+                  {chip}
+                  <span className="sr-only">{on ? "Has it" : "Doesn't have it"}</span>
                 </div>
               );
             })}
@@ -145,10 +171,11 @@ function Editor({ org, cat, person, onSaved }: { org: OrgDetail; cat: Permission
             </div>
           )}
           {error && <Notice tone="bad">{error}</Notice>}
-          {done && !dirty && <p role="status" className="m-0 text-sm font-semibold text-good">Permissions saved. They apply from their next action.</p>}
+          {done && !dirty && <p ref={savedNote} tabIndex={-1} role="status" className="m-0 text-sm font-semibold text-good outline-none">Permissions saved. They apply from their next action.</p>}
           {dirty && (
             <div className="flex flex-wrap gap-2">
-              {preview ? <Button disabled={busy} onClick={() => run(false)}>{busy ? "Saving…" : "Save permissions"}</Button> : <Button disabled={busy} onClick={() => run(true)}>Preview changes</Button>}
+              {/* One button whose words change, so focus stays on it from preview to save. */}
+              <Button disabled={busy} onClick={() => run(!preview)}>{preview ? (busy ? "Saving…" : "Save permissions") : "Preview changes"}</Button>
               <Button variant="secondary" onClick={() => { setRole(person.role); setCustom(startCustom); setAdded(new Set((person.added ?? []) as PermissionKey[])); setRemoved(new Set((person.removed ?? []) as PermissionKey[])); changed(); }}>Undo my changes</Button>
             </div>
           )}
@@ -168,21 +195,27 @@ export function Roles({ org }: { org: OrgDetail }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [removing, setRemoving] = useState<{ role: CustomRole; affects: number } | null>(null);
   const [note, setNote] = useState("");
+  const [problem, setProblem] = useState("");
+  const noteRef = useRef<HTMLDivElement>(null);
+  // After saving or deleting, focus goes to what happened.
+  useEffect(() => { if (note) noteRef.current?.focus(); }, [note]);
   const load = () => api.permissions(org.id).then(setCat).catch((e) => setError(msg(e, "Couldn't load roles.")));
   useEffect(() => { void load(); }, [org.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!mayGrantAny(org)) return <Notice tone="warn">Only people who can give permissions see roles.</Notice>;
   if (error) return <Notice tone="bad">{error}</Notice>;
   if (!cat) return <Spinner label="Loading roles" />;
-  const limitedMe = org.can.permissions?.includes("grant.any") === false && !!cat.roles.find((r) => r.key === org.role)?.limitedToDepartment;
+  // Department-limited viewers (by role or by custom role) only make roles limited to the department.
+  const limitedMe = !!cat.limited;
   return (
     <>
       <Card aria-label="Custom roles" className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="m-0 text-lg font-bold">Custom roles</h2>
-          {!draft && <Button onClick={() => { setNote(""); setDraft({ id: null, name: "", permissions: new Set(), limited: limitedMe }); }}><Plus aria-hidden size={18} /> New role</Button>}
+          {!draft && <Button onClick={() => { setNote(""); setProblem(""); setDraft({ id: null, name: "", permissions: new Set(), limited: limitedMe }); }}><Plus aria-hidden size={18} /> New role</Button>}
         </div>
         <p className="m-0 text-sm text-ink-2">A custom role is a named set of permissions you give in place of a role's defaults. Changing one changes it for everyone who has it.</p>
-        {note && <Notice tone="good">{note}</Notice>}
+        {note && <div ref={noteRef} tabIndex={-1} className="outline-none"><Notice tone="good">{note}</Notice></div>}
+        {problem && <Notice tone="bad">{problem}</Notice>}
         {draft && <RoleForm org={org} cat={cat} draft={draft} limitedMe={limitedMe} onDone={(text) => { setDraft(null); setNote(text); void load(); }} onCancel={() => setDraft(null)} />}
         {cat.customRoles.length === 0 && !draft && <p className="m-0 text-[15px] text-muted">No custom roles yet.</p>}
         {cat.customRoles.length > 0 && (
@@ -191,14 +224,14 @@ export function Roles({ org }: { org: OrgDetail }) {
               <li key={r.id} className="flex flex-col gap-2 border-t border-line py-3 first:border-t-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="flex min-w-0 flex-1 flex-col"><strong className="text-[15px]">{r.name}</strong><span className="text-sm text-ink-2">{plural(r.permissions.length, "permission")} · {plural(r.people, "person", "people")}{r.limited ? " · limited to their department" : ""}</span></span>
-                  <Button variant="secondary" aria-label={`Edit ${r.name}`} onClick={() => { setNote(""); setRemoving(null); setDraft({ id: r.id, name: r.name, permissions: new Set(r.permissions), limited: r.limited }); }}><Pencil aria-hidden size={16} /> Edit</Button>
-                  <Button variant="ghost" aria-label={`Delete ${r.name}`} onClick={() => { setNote(""); api.deleteRole(org.id, r.id, true).then((x) => setRemoving({ role: r, affects: x.affects })).catch((e) => setNote(msg(e, "You can't delete this role."))); }}><Trash2 aria-hidden size={16} /></Button>
+                  <Button variant="secondary" aria-label={`Edit ${r.name}`} onClick={() => { setNote(""); setProblem(""); setRemoving(null); setDraft({ id: r.id, name: r.name, permissions: new Set(r.permissions), limited: r.limited }); }}><Pencil aria-hidden size={16} /> Edit</Button>
+                  <Button variant="ghost" aria-label={`Delete ${r.name}`} onClick={() => { setNote(""); setProblem(""); api.deleteRole(org.id, r.id, true).then((x) => setRemoving({ role: r, affects: x.affects })).catch((e) => setProblem(msg(e, "You can't delete this role."))); }}><Trash2 aria-hidden size={16} /></Button>
                 </div>
                 {removing?.role.id === r.id && (
                   <div role="status" className="flex flex-col gap-2 rounded-xl bg-warn-soft/50 p-3 text-sm ring-1 ring-warn/30">
                     <span>{removing.affects ? `${plural(removing.affects, "person", "people")} go back to their role's defaults (their own added and removed permissions stay).` : "Nobody has this role."}</span>
                     <div className="flex flex-wrap gap-2">
-                      <Button variant="danger" onClick={() => api.deleteRole(org.id, r.id, false).then(() => { setRemoving(null); setNote(`Deleted ${r.name}.`); void load(); }).catch((e) => setNote(msg(e, "Couldn't delete it.")))}>Delete {r.name}</Button>
+                      <Button variant="danger" onClick={() => api.deleteRole(org.id, r.id, false).then(() => { setRemoving(null); setNote(`Deleted ${r.name}.`); void load(); }).catch((e) => setProblem(msg(e, "Couldn't delete it.")))}>Delete {r.name}</Button>
                       <Button variant="secondary" onClick={() => setRemoving(null)}>Cancel</Button>
                     </div>
                   </div>
@@ -250,7 +283,8 @@ function RoleForm({ org, cat, draft, limitedMe, onDone, onCancel }: { org: OrgDe
   return (
     <form aria-label={draft.id ? `Edit ${draft.name}` : "New role"} className="flex flex-col gap-3 rounded-2xl bg-surface-2 p-4 ring-1 ring-line" onSubmit={(e) => { e.preventDefault(); save(!preview); }}>
       <label className="flex flex-col gap-1.5 text-sm font-semibold">Role name<input value={name} maxLength={60} onChange={(e) => { setName(e.target.value); edited(); }} placeholder="For example: Payroll clerk" className={input} /></label>
-      <label className="flex min-h-11 items-center gap-3 text-[15px]"><input type="checkbox" className="h-5 w-5" checked={limited} disabled={limitedMe} onChange={(e) => { setLimited(e.target.checked); edited(); }} /> Limited to their department</label>
+      <label className="flex min-h-11 items-center gap-3 text-[15px]"><input type="checkbox" className="h-5 w-5" checked={limited || limitedMe} disabled={limitedMe} aria-describedby={limitedMe ? "role-limited-note" : undefined} onChange={(e) => { setLimited(e.target.checked); edited(); }} /> Limited to their department</label>
+      {limitedMe && <p id="role-limited-note" className="m-0 -mt-2 text-sm text-ink-2">You give access only within your department, so roles you make are always limited to it.</p>}
       {cat.groups.map((g) => {
         const list = cat.catalog.filter((p) => p.group === g && p.key !== "own");
         if (!list.length) return null;
@@ -259,8 +293,8 @@ function RoleForm({ org, cat, draft, limitedMe, onDone, onCancel }: { org: OrgDe
             <legend className="ml-3 px-1 text-sm font-bold">{g}</legend>
             {list.map((p) => (
               <label key={p.key} className="flex min-h-11 items-center gap-3 border-t border-line px-3 py-1.5 first-of-type:border-t-0">
-                <input type="checkbox" className="h-5 w-5 shrink-0" checked={perms.has(p.key)} disabled={!p.grantable} onChange={(e) => { const n = new Set(perms); if (e.target.checked) n.add(p.key); else n.delete(p.key); setPerms(n); edited(); }} />
-                <span className="flex min-w-0 flex-col"><span className={`text-[14px] ${p.grantable ? "" : "text-muted"}`}>{p.name}</span>{!p.grantable && <span className="text-xs text-muted">{p.group === "Finance" || p.key.startsWith("grant.") ? "Only people who can grant any permission give this." : "You can only give permissions you hold."}</span>}</span>
+                <input type="checkbox" className="h-5 w-5 shrink-0" checked={perms.has(p.key)} disabled={!p.grantable || !withinLimit(p.key, limitedMe)} onChange={(e) => { const n = new Set(perms); if (e.target.checked) n.add(p.key); else n.delete(p.key); setPerms(n); edited(); }} />
+                <span className="flex min-w-0 flex-col"><span className={`text-[14px] ${p.grantable && withinLimit(p.key, limitedMe) ? "" : "text-muted"}`}>{p.name}</span>{!p.grantable ? <span className="text-xs text-muted">{notYours(p)}</span> : !withinLimit(p.key, limitedMe) && <span className="text-xs text-muted">You can only give access limited to your department.</span>}</span>
               </label>
             ))}
           </fieldset>
