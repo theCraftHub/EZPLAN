@@ -10,6 +10,7 @@ import { BRAND } from "@rakuplan/shared";
 import type { Clock, Db, ServerConfig, User } from "./ports";
 import { notify } from "./notify";
 import { isPlatformAdmin } from "./safety";
+import { workspaceRight, workspaceRightHolders, workspacesWithRight } from "./permissions";
 import { customerWho, readWho, teamWho, whoLine, type Who } from "./authors";
 import { bareAddress, caseFromReply, mailSettings, REPLY_MARKER, replyAddress, replyText, sendEmail, type Mailer } from "./mail";
 
@@ -20,12 +21,11 @@ const TEAM = `${BRAND.name} safety team`;
 
 type CaseRow = { id: string; workspace_id: string; report_id: string; reporter_id: string; status: string; created_at: number; updated_at: number };
 
-/** Managers of a case's company who may see it: never the reporter. */
-const caseManagers = (db: Db, c: CaseRow) =>
-  db.all<{ id: string; name: string; email: string }>(
-    `SELECT u.id, u.name, u.email FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? AND m.role = 'manager' AND u.id != ? AND u.suspended_at IS NULL`,
-    [c.workspace_id, c.reporter_id],
-  );
+/** Who in a case's company may see it (support.safety there; a personal workspace's managers): never the reporter. */
+const caseManagers = async (db: Db, c: CaseRow) => {
+  const ids = (await workspaceRightHolders(db, c.workspace_id, "support.safety")).filter((id) => id !== c.reporter_id);
+  return ids.length ? db.all<{ id: string; name: string; email: string }>(`SELECT id, name, email FROM users WHERE id IN (SELECT value FROM json_each(?)) AND suspended_at IS NULL`, [JSON.stringify(ids)]) : [];
+};
 
 /** The safety team's accounts (for the bell); their emails come from PLATFORM_ADMINS. */
 const staffUsers = (db: Db, config: ServerConfig) => {
@@ -74,7 +74,7 @@ async function post(d: CaseDeps, c: CaseRow, m: { authorId: string | null; autho
 export async function openCases(d: CaseDeps, reportId: string, reporterId: string, workspaceIds: string[]): Promise<string[]> {
   const ids: string[] = [];
   for (const ws of workspaceIds) {
-    const others = await d.db.first(`SELECT 1 AS x FROM members WHERE workspace_id = ? AND role = 'manager' AND user_id != ?`, [ws, reporterId]);
+    const others = (await workspaceRightHolders(d.db, ws, "support.safety")).some((id) => id !== reporterId);
     if (!others) continue; // a private workspace: nobody else to tell
     const now = d.clock.now();
     const c: CaseRow = { id: crypto.randomUUID(), workspace_id: ws, report_id: reportId, reporter_id: reporterId, status: "open", created_at: now, updated_at: now };
@@ -93,7 +93,7 @@ export function registerSafetyCaseRoutes(app: Hono<{ Variables: { user: User } }
   const roleIn = async (c: CaseRow, user: User): Promise<"staff" | "manager" | null> => {
     if (isPlatformAdmin(config, user)) return "staff";
     if (user.id === c.reporter_id) return null;
-    return (await db.first(`SELECT 1 AS x FROM members WHERE workspace_id = ? AND user_id = ? AND role = 'manager'`, [c.workspace_id, user.id])) ? "manager" : null;
+    return (await workspaceRight(db, c.workspace_id, user.id, "support.safety")) ? "manager" : null;
   };
 
   app.get("/api/safety-cases", async (c) => {
@@ -104,9 +104,9 @@ export function registerSafetyCaseRoutes(app: Hono<{ Variables: { user: User } }
          (SELECT author_name FROM safety_case_messages WHERE case_id = sc.id ORDER BY created_at DESC, rowid DESC LIMIT 1) AS last,
          (SELECT from_staff FROM safety_case_messages WHERE case_id = sc.id ORDER BY created_at DESC, rowid DESC LIMIT 1) AS last_staff
        FROM safety_cases sc JOIN workspaces w ON w.id = sc.workspace_id
-       WHERE ${staff ? "1 = 1" : "sc.reporter_id != ? AND sc.workspace_id IN (SELECT workspace_id FROM members WHERE user_id = ? AND role = 'manager')"}
+       WHERE ${staff ? "1 = 1" : "sc.reporter_id != ? AND sc.workspace_id IN (SELECT value FROM json_each(?))"}
        ORDER BY (sc.status = 'open') DESC, sc.updated_at DESC LIMIT 100`,
-      staff ? [] : [user.id, user.id],
+      staff ? [] : [user.id, JSON.stringify(await workspacesWithRight(db, user.id, "support.safety"))],
     );
     return c.json({ items: rows.map((r) => ({ id: r.id, workspace: r.ws, status: r.status, lastFrom: r.last_staff && !staff ? TEAM : r.last, updatedAt: Number(r.updated_at) })) });
   });

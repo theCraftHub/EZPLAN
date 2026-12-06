@@ -283,7 +283,9 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       const held = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN.replace("Sentinel fit-out", "Sentinel [refuse]") }, OWNER)).body.id as string;
       const link = (await req("POST", `/api/plans/${held}/invites`, { email: "ed@outside.test", role: "editor" }, OWNER)).body.link as string;
       expect((await req("POST", `/api/invites/${link.split("/invite/")[1]}/accept`, {}, EDIT)).status).toBe(200);
-      expect((await req("POST", `/api/plans/${held}/ai/check`, {}, EDIT)).status).toBe(423);
+      // Outside people don't use the company's AI (no ai.use): the Owner runs it.
+      expect((await req("POST", `/api/plans/${held}/ai/check`, {}, EDIT)).status).toBe(403);
+      expect((await req("POST", `/api/plans/${held}/ai/check`, {}, OWNER)).status).toBe(423);
       const rows = await host.sql!(`SELECT excerpt FROM safety_holds WHERE plan_id = ?`, [held]);
       expect(rows.length).toBe(1);
       expect(rows[0]!.excerpt).toContain("Buy panels");
@@ -352,10 +354,14 @@ export function redactionContract(hostName: string, factory: HostFactory) {
       sockets.push(c);
       c.send({ t: "hello" });
       expect(JSON.stringify(await c.next((x) => x.t === "welcome"))).toMatch(COST);
+      // Only orphaned plans get a new owner: she becomes a Guest who keeps the plan (invited to it), so it's orphaned.
+      await host.sql!(`INSERT INTO plan_members (plan_id, user_id, role, added_by, added_at) VALUES (?, 'u-ra', 'editor', 'u-ro', 0)`, [own]);
+      expect((await req("POST", `/api/orgs/${org}/people/bulk`, { action: "role", ids: ["u-ra"], value: "guest" }, OWNER)).status).toBe(200);
       expect((await req("POST", `/api/orgs/${org}/plans/${own}/owner`, { userId: "u-ro" }, OWNER)).status).toBe(200);
       expect(await c.closedBy).toBe(4003);
       expect((await get(`/api/plans/${own}`, ADMIN)).body.canSeeBudget).toBe(false);
       expect((await op({ kind: "setField", taskId: "T1", field: "cost", value: { planned: 1 } }, ADMIN, own)).status).toBe(403);
+      expect((await req("POST", `/api/orgs/${org}/people/bulk`, { action: "role", ids: ["u-ra"], value: "admin" }, OWNER)).status).toBe(200);
     });
 
     it("a company import by someone without wages keeps no hourly rates", async () => {

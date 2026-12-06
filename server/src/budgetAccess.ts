@@ -70,6 +70,23 @@ export async function moneyLevel(db: Db, planId: string, userId: string, plan?: 
   return hasPermission(await permissionsOf(db, p.org_id, userId), "finance.wages") ? "wages" : "budget";
 }
 
+/** How many of the company's plans (not archived) let this department see their budget. */
+export async function departmentBudgetPlans(db: Db, orgId: string, department: string | null | undefined): Promise<number> {
+  const key = deptKey(department);
+  if (!key) return 0;
+  const rows = await db.all<{ plan_id: string; value: string }>(
+    `SELECT g.plan_id, g.value FROM budget_grants g JOIN plans p ON p.id = g.plan_id JOIN workspaces w ON w.id = p.workspace_id WHERE w.org_id = ? AND g.kind = 'department' AND p.state != 'archived'`,
+    [orgId],
+  );
+  return new Set(rows.filter((r) => deptKey(r.value) === key).map((r) => r.plan_id)).size;
+}
+
+/** What a department move or invite brings with it: "People moved into X will be able to see the budgets of N plans." */
+export async function departmentBudgetWarning(db: Db, orgId: string, department: string | null | undefined, verb: "moved into" | "joining"): Promise<string | null> {
+  const n = await departmentBudgetPlans(db, orgId, department);
+  return n ? `People ${verb} ${department!.trim().replace(/\s+/g, " ")} will be able to see the budgets of ${n} ${n === 1 ? "plan" : "plans"}.` : null;
+}
+
 /** The people and departments added to a plan's budget, by name. */
 export async function budgetGrants(db: Db, planId: string): Promise<BudgetGrants> {
   const users = await db.all<{ id: string; name: string }>(`SELECT u.id, u.name FROM budget_grants g JOIN users u ON u.id = g.value WHERE g.plan_id = ? AND g.kind = 'user' ORDER BY lower(u.name)`, [planId]);
@@ -111,10 +128,11 @@ function readGrants(b: unknown): { userIds: string[]; departments: string[] } | 
 
 export function registerBudgetAccessRoutes(app: Hono<{ Variables: { user: User } }>, d: BudgetAccessDeps) {
   const { db, clock } = d;
-  // Who always sees it: the plan's managers, and by name everyone who sees every company budget.
+  // Who always sees it: the plan's managers, and by name everyone who sees every company budget
+  // (finance.budgets) or manages who sees any (finance.budgetAccess, which shows them every budget too).
   const always = async (p: BudgetPlan) => {
     if (!p.org_id) return ["Plan managers"];
-    const ids = (await everyonesPermissions(db, p.org_id)).filter((m) => hasPermission(m, "finance.budgets")).map((m) => m.userId);
+    const ids = (await everyonesPermissions(db, p.org_id)).filter((m) => hasPermission(m, "finance.budgets") || hasPermission(m, "finance.budgetAccess")).map((m) => m.userId);
     const names = ids.length ? (await db.all<{ name: string }>(`SELECT name FROM users WHERE id IN (SELECT value FROM json_each(?)) ORDER BY lower(name)`, [JSON.stringify(ids)])).map((u) => u.name) : [];
     return ["Plan managers", ...names];
   };

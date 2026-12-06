@@ -8,12 +8,9 @@ import type { Clock, Db, ServerConfig, User } from "../ports";
 import { DEFAULT_AI_LIMITS } from "../ports";
 import { monthOf, type AiService } from "./routes";
 import { notify } from "../notify";
+import { workspaceRight, workspaceRightHolders } from "../permissions";
 
 type Role = "manager" | "editor" | "viewer";
-
-/** Permissions for AI credits. With organizations (phase 1b/4) these map to Owner, Admin, Billing admin. */
-export const canManageAiCredits = (role: Role | null | undefined) => role === "manager";
-export const canViewAiSpending = (role: Role | null | undefined) => role === "manager";
 
 /** A cell safe to open in a spreadsheet: formulas are neutralized (section 4c). */
 export function csvCell(v: unknown): string {
@@ -33,6 +30,10 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   const roleIn = async (ws: string, userId: string) => (await db.first<{ role: Role }>(`SELECT role FROM members WHERE workspace_id = ? AND user_id = ?`, [ws, userId]))?.role ?? null;
   const noWs = { error: "That workspace doesn't exist or you aren't in it." };
   const notAllowed = { error: "Only people who manage AI credits for this workspace can do that." };
+  // Who manages AI credits and sees AI spending: in a personal workspace its managers; in a company
+  // workspace holders of `ai.credits` and `ai.spending` (permissions.ts workspaceRight).
+  const credits = (ws: string, userId: string) => workspaceRight(db, ws, userId, "ai.credits");
+  const spending = (ws: string, userId: string) => workspaceRight(db, ws, userId, "ai.spending");
   const positive = (v: unknown, max = 1000) => (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= max ? (v as number) : null);
 
   // A person asks for more AI this month. Anyone who uses AI here can ask (workspace members, and
@@ -44,7 +45,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
     const guest = member ? null : await db.first(`SELECT 1 AS x FROM plan_members pm JOIN plans p ON p.id = pm.plan_id WHERE pm.user_id = ? AND p.workspace_id = ? LIMIT 1`, [user.id, ws]);
     if (!member && !guest) return c.json(noWs, 404);
     // People who manage credits here give themselves more in AI credits; asking themselves makes no sense.
-    if (canManageAiCredits(member)) return c.json({ error: "You manage AI credits here, so you can add more yourself in AI credits." }, 400);
+    if (await credits(ws, user.id)) return c.json({ error: "You manage AI credits here, so you can add more yourself in AI credits." }, 400);
     const b = await c.req.json<{ checks?: unknown; reports?: unknown; note?: unknown }>().catch(() => null);
     const checks = positive(b?.checks ?? 0, 500);
     const reports = positive(b?.reports ?? 0, 500);
@@ -53,8 +54,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
     if (await db.first(`SELECT 1 AS x FROM ai_credit_requests WHERE workspace_id = ? AND user_id = ? AND status = 'pending'`, [ws, user.id])) return c.json({ error: "You already have a request waiting. You'll be told when it's answered." }, 409);
     const id = crypto.randomUUID();
     await db.run(`INSERT INTO ai_credit_requests (id, workspace_id, user_id, checks, reports, note, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`, [id, ws, user.id, checks, reports, note, clock.now()]);
-    const managers = await db.all<{ user_id: string; role: Role }>(`SELECT user_id, role FROM members WHERE workspace_id = ?`, [ws]);
-    for (const m of managers.filter((x) => canManageAiCredits(x.role))) await notify(db, clock.now(), { userId: m.user_id, kind: "credit-request", text: `${user.name} asks for ${amount(checks, reports)}`, link: `/admin/ai/${ws}` }, user.id);
+    for (const m of await workspaceRightHolders(db, ws, "ai.credits")) await notify(db, clock.now(), { userId: m, kind: "credit-request", text: `${user.name} asks for ${amount(checks, reports)}`, link: `/admin/ai/${ws}` }, user.id);
     return c.json({ id }, 201);
   });
 
@@ -62,14 +62,14 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/workspaces/:ws/ai/requests", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    const role = await roleIn(ws, user.id);
-    const mine = !canManageAiCredits(role);
+    const mine = !(await credits(ws, user.id));
     const rows = await db.all<{ id: string; user_id: string; name: string; checks: number; reports: number; note: string | null; status: string; decider: string | null; created_at: number; decided_at: number | null }>(
       `SELECT r.id, r.user_id, u.name, r.checks, r.reports, r.note, r.status, d.name AS decider, r.created_at, r.decided_at FROM ai_credit_requests r JOIN users u ON u.id = r.user_id LEFT JOIN users d ON d.id = r.decided_by
        WHERE r.workspace_id = ?${mine ? " AND r.user_id = ?" : ""} ORDER BY (r.status = 'pending') DESC, r.created_at DESC, r.rowid DESC LIMIT 100`,
       mine ? [ws, user.id] : [ws],
     );
-    const approvers = (await db.all<{ name: string; role: Role }>(`SELECT u.name, m.role FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`, [ws])).filter((m) => canManageAiCredits(m.role)).map((m) => m.name);
+    const holders = await workspaceRightHolders(db, ws, "ai.credits");
+    const approvers = holders.length ? (await db.all<{ name: string }>(`SELECT name FROM users WHERE id IN (SELECT value FROM json_each(?)) ORDER BY lower(name)`, [JSON.stringify(holders)])).map((u) => u.name) : [];
     return c.json({ canManage: !mine, approvers, requests: rows.map((r) => ({ id: r.id, userId: r.user_id, name: r.name, checks: Number(r.checks), reports: Number(r.reports), note: r.note, status: r.status, decidedBy: r.decider, createdAt: Number(r.created_at), decidedAt: r.decided_at === null ? null : Number(r.decided_at) })) });
   });
 
@@ -77,7 +77,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.post("/api/workspaces/:ws/ai/requests/:rid", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canManageAiCredits(await roleIn(ws, user.id))) return c.json(notAllowed, 403);
+    if (!(await credits(ws, user.id))) return c.json(notAllowed, 403);
     const r = await db.first<{ user_id: string; checks: number; reports: number; status: string }>(`SELECT user_id, checks, reports, status FROM ai_credit_requests WHERE id = ? AND workspace_id = ?`, [c.req.param("rid"), ws]);
     if (!r) return c.json({ error: "That request doesn't exist." }, 404);
     if (r.status !== "pending") return c.json({ error: "That request was already answered." }, 409);
@@ -105,7 +105,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/workspaces/:ws/ai/admin", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canManageAiCredits(await roleIn(ws, user.id))) return c.json(notAllowed, 403);
+    if (!(await credits(ws, user.id))) return c.json(notAllowed, 403);
     const pool = await svc.pool(ws);
     const allowances = await db.all<{ user_id: string; monthly_checks: number; monthly_reports: number }>(`SELECT user_id, monthly_checks, monthly_reports FROM ai_allowances WHERE workspace_id = ?`, [ws]);
     const def = allowances.find((a) => a.user_id === "*");
@@ -121,7 +121,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.put("/api/workspaces/:ws/ai/allowances/:userId", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canManageAiCredits(await roleIn(ws, user.id))) return c.json(notAllowed, 403);
+    if (!(await credits(ws, user.id))) return c.json(notAllowed, 403);
     const b = await c.req.json<{ checks?: unknown; reports?: unknown }>().catch(() => null);
     const checks = positive(b?.checks, 10000);
     const reports = positive(b?.reports, 10000);
@@ -139,7 +139,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.post("/api/workspaces/:ws/ai/topup", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canManageAiCredits(await roleIn(ws, user.id))) return c.json(notAllowed, 403);
+    if (!(await credits(ws, user.id))) return c.json(notAllowed, 403);
     const b = await c.req.json<{ checks?: unknown; reports?: unknown; reason?: unknown }>().catch(() => null);
     const checks = positive(b?.checks ?? 0, limits.poolMax);
     const reports = positive(b?.reports ?? 0, limits.poolMax);
@@ -153,7 +153,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.put("/api/workspaces/:ws/members/:userId/department", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canManageAiCredits(await roleIn(ws, user.id))) return c.json(notAllowed, 403);
+    if (!(await credits(ws, user.id))) return c.json(notAllowed, 403);
     const b = await c.req.json<{ department?: unknown }>().catch(() => null);
     const dep = typeof b?.department === "string" ? b.department.trim().slice(0, 80) : "";
     const r = await db.run(`UPDATE members SET department = ? WHERE workspace_id = ? AND user_id = ?`, [dep || null, ws, c.req.param("userId")]);
@@ -241,7 +241,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/workspaces/:ws/ai/spending", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canViewAiSpending(await roleIn(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
+    if (!(await spending(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
     const b = await breakdown(ws, query(c));
     const days = Math.round(b.p.span / 86_400_000);
     const pool = await svc.pool(ws);
@@ -264,7 +264,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/workspaces/:ws/ai/spending/:type/:key", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canViewAiSpending(await roleIn(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
+    if (!(await spending(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
     const type = c.req.param("type");
     const key = decodeURIComponent(c.req.param("key"));
     const b = await breakdown(ws, query(c));
@@ -285,7 +285,7 @@ export function registerAiAdminRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/workspaces/:ws/ai/spending.csv", async (c) => {
     const user = c.get("user");
     const ws = c.req.param("ws");
-    if (!canViewAiSpending(await roleIn(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
+    if (!(await spending(ws, user.id))) return c.json({ error: "Only people allowed to see AI spending for this workspace can open this." }, 403);
     const view = c.req.query("view") ?? "people";
     const b = await breakdown(ws, query(c));
     const list = view === "projects" ? b.projects : view === "departments" ? b.departments : b.people;

@@ -36,7 +36,8 @@ import { costUsd, withRefusalRule, type AiEngine, type AiResult } from "./engine
 
 import { canEdit, type Role } from "../roles";
 import { notify } from "../notify";
-type Access = { workspace_id: string; role: Role } | null;
+import { hasPermission, permissionsOf } from "../permissions";
+type Access = { workspace_id: string; role: Role; org_id?: string | null } | null;
 export type Feature = "check" | "report" | "moderation";
 
 export interface AiDeps {
@@ -154,8 +155,13 @@ export type AiService = ReturnType<typeof aiService>;
 const notFound = { error: "This plan doesn't exist or you don't have access to it." };
 const heldMessage = "This plan is waiting for a safety review. AI features, sharing and exports are paused until then; everything else works.";
 
+/** Why a company plan's AI is off for this person (Use AI not held; Guests and outside people never hold it). */
+export const NO_AI_USE = "Your company hasn't turned on AI for you.";
+
 export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: AiDeps, svc: AiService) {
   const { db, clock } = d;
+  /** Whether this person may use AI on this plan: always on personal plans; on company plans with `ai.use`. */
+  const mayUseAi = async (a: NonNullable<Access>, userId: string) => !a.org_id || hasPermission(await permissionsOf(db, a.org_id, userId), "ai.use");
   const stateOf = async (id: string) => (await db.first<{ state: string }>(`SELECT state FROM plans WHERE id = ?`, [id]))?.state ?? "active";
   const suppressionsOf = async (id: string) =>
     (await db.all<{ id: string; kind: SuggestionKind; text: string; task_ids: string; name: string | null; created_at: number }>(`SELECT s.id, s.kind, s.text, s.task_ids, u.name, s.created_at FROM ai_suppressions s LEFT JOIN users u ON u.id = s.created_by WHERE s.plan_id = ? ORDER BY s.created_at DESC`, [id])).map((s) => ({ id: s.id, kind: s.kind, text: s.text, taskIds: JSON.parse(s.task_ids) as string[], by: s.name ?? "Someone", createdAt: Number(s.created_at) }));
@@ -169,6 +175,7 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     const room = await d.loadRoom(id);
     return c.json({
       enabled: !!d.ai,
+      allowed: await mayUseAi(a, user.id),
       workspaceId: a.workspace_id,
       held: (await stateOf(id)) === "review",
       review: row ? { result: JSON.parse(row.result), planVersion: Number(row.plan_version), hidden: Number(row.hidden), createdAt: Number(row.created_at), by: row.name ?? "Someone", changedSince: (room?.seq ?? 0) !== Number(row.plan_version) } : null,
@@ -183,6 +190,7 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     const a = await d.access(id, user.id);
     if (!a) return c.json(notFound, 404);
     if (!canEdit(a.role)) return c.json({ error: "Only people who can edit this plan can run AI checks." }, 403);
+    if (!(await mayUseAi(a, user.id))) return c.json({ error: NO_AI_USE }, 403);
     if (!d.ai) return c.json({ error: "AI checks are off on this server. The free Plan Check still works." }, 503);
     if ((await stateOf(id)) === "review") return c.json({ error: heldMessage }, 423);
     if ((await stateOf(id)) === "archived") return c.json({ error: "This plan is archived. Restore it to use AI." }, 423);
@@ -259,6 +267,7 @@ export function registerAiRoutes(app: Hono<{ Variables: { user: User } }>, d: Ai
     const template = templateReport(facts);
     if (b?.ai !== true) return c.json({ facts, text: template, source: "template" });
     if (!canEdit(a.role)) return c.json({ error: "Only people who can edit this plan can run AI reports." }, 403);
+    if (!(await mayUseAi(a, user.id))) return c.json({ error: NO_AI_USE }, 403);
     if (!d.ai) return c.json({ facts, text: template, source: "template", note: "AI wording is off on this server, so this is the plain version." });
     if ((await stateOf(id)) === "review") return c.json({ error: heldMessage }, 423);
     if ((await stateOf(id)) === "archived") return c.json({ error: "This plan is archived. Restore it to use AI." }, 423);

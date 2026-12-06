@@ -210,6 +210,8 @@ export interface AiUsage {
 
 export interface AiState {
   enabled: boolean;
+  /** False on a company plan when the company hasn't given me Use AI. */
+  allowed?: boolean;
   workspaceId: string;
   held: boolean;
   review: { result: AiReview; planVersion: number; hidden: number; createdAt: number; by: string; changedSince: boolean } | null;
@@ -299,7 +301,7 @@ export const api = {
   setRules: (id: string, preset: RulePreset) => call<{ rules: OrgRules }>(`/api/orgs/${encodeURIComponent(id)}/settings`, { method: "PUT", body: JSON.stringify({ preset }) }),
   addDomain: (id: string, domain: string) => call<{ domain: string; record: string }>(`/api/orgs/${encodeURIComponent(id)}/domains`, { method: "POST", body: JSON.stringify({ domain }) }),
   checkDomain: (id: string, domain: string) => call<{ verified: boolean; reason?: string }>(`/api/orgs/${encodeURIComponent(id)}/domains/${encodeURIComponent(domain)}/check`, { method: "POST", body: "{}" }),
-  checkPeople: (id: string, people: OrgInviteRequest[]) => call<{ rows: OrgInviteCheck[]; seatsLeft: number; willInvite: number; skipped: number }>(`/api/orgs/${encodeURIComponent(id)}/invites`, { method: "POST", body: JSON.stringify({ people, dryRun: true }) }),
+  checkPeople: (id: string, people: OrgInviteRequest[]) => call<{ rows: OrgInviteCheck[]; seatsLeft: number; willInvite: number; skipped: number; warnings?: string[] }>(`/api/orgs/${encodeURIComponent(id)}/invites`, { method: "POST", body: JSON.stringify({ people, dryRun: true }) }),
   orgPeople: (id: string) => call<{ people: OrgPerson[]; reclaimable: string[]; inactiveDays: number }>(`/api/orgs/${encodeURIComponent(id)}/people`),
   bulkPeople: (id: string, action: BulkAction, ids: string[], value: string | undefined, dryRun: boolean, rate?: number | null) => call<BulkResult>(`/api/orgs/${encodeURIComponent(id)}/people/bulk`, { method: "POST", body: JSON.stringify({ action, ids, value, dryRun, ...(action === "rate" ? { rate: rate ?? null } : {}) }) }),
   permissions: (id: string) => call<PermissionCatalog>(`/api/orgs/${encodeURIComponent(id)}/permissions`),
@@ -311,7 +313,7 @@ export const api = {
   setDepartmentRates: (id: string, departments: { name: string; hourlyRate: number | null }[]) => call<{ departments: Department[] }>(`/api/orgs/${encodeURIComponent(id)}/departments`, { method: "PUT", body: JSON.stringify({ departments }) }),
   undoBulk: (id: string, batch: string) => call<{ ok: true; restored: number }>(`/api/orgs/${encodeURIComponent(id)}/undo/${encodeURIComponent(batch)}`, { method: "POST", body: "{}" }),
   orgPerson: (id: string, userId: string) => call<{ person: OrgPerson; plans: { id: string; title: string }[]; sessions: number; activity: { at: number; actor: string; action: string; target: string }[]; edit?: { ok: boolean; reason: string | null } }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}`),
-  transferOwnership: (id: string, userId: string, dryRun: boolean) => call<{ from: { id: string; name: string }; to: { id: string; name: string } }>(`/api/orgs/${encodeURIComponent(id)}/transfer`, { method: "POST", body: JSON.stringify({ userId, dryRun }) }),
+  transferOwnership: (id: string, userId: string, dryRun: boolean) => call<{ from: TransferSide; to: TransferSide }>(`/api/orgs/${encodeURIComponent(id)}/transfer`, { method: "POST", body: JSON.stringify({ userId, dryRun }) }),
   signOutPerson: (id: string, userId: string) => call<{ ended: number }>(`/api/orgs/${encodeURIComponent(id)}/people/${encodeURIComponent(userId)}/signout`, { method: "POST", body: "{}" }),
   addWorkspace: (id: string, name: string) => call<{ id: string; name: string }>(`/api/orgs/${encodeURIComponent(id)}/workspaces`, { method: "POST", body: JSON.stringify({ name }) }),
   invitePeople: (id: string, people: OrgInviteRequest[]) => call<{ invited: { email: string; link: string; role: OrgRole }[]; skipped: OrgInviteCheck[] }>(`/api/orgs/${encodeURIComponent(id)}/invites`, { method: "POST", body: JSON.stringify({ people }) }),
@@ -412,10 +414,15 @@ export interface OrgPerson {
   hourlyRate?: number | null;
 }
 export type BulkAction = "role" | "department" | "workspace" | "deactivate" | "reactivate" | "resend" | "cancel" | "rate";
+/** One side of an ownership transfer: what they gain and lose (the old Owner keeps the rest as added). */
+export interface TransferSide { id: string; name: string; gains: PermissionKey[]; loses: PermissionKey[] }
+
 export interface BulkResult {
   changes: { id: string; name: string; email: string; from: string; to: string }[];
   skipped: { id: string; name: string; email: string; reason: string }[];
   undoId?: string | null; undoUntil?: number | null; links?: { email: string; link: string }[];
+  /** Dry runs: what else the change brings (a department with budget access on some plans). */
+  warnings?: string[];
 }
 export interface OffboardSummary {
   dryRun?: boolean; done?: boolean;

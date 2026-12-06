@@ -6,8 +6,10 @@
 import { allTasks, awaitingApproval, describeOp, sameName, newRoom, serverApply, taskBefore, type Actor, type Applied, type OpEnvelope, type Plan, type RoomState } from "@rakuplan/shared";
 import { recordActivity } from "./activity";
 import { moneyLevel } from "./budgetAccess";
+import { strongest } from "./invites";
 import { notify, userForName } from "./notify";
 import type { ApplyResult, Clock, Db } from "./ports";
+import type { Role } from "./roles";
 
 /** How many recent edit IDs a room remembers to ignore replays (sent again after a reconnect). */
 const REMEMBERED_OP_IDS = 2000;
@@ -118,6 +120,11 @@ export class PlanRoomCore {
     return moneyEpochOf(this.db, this.planId);
   }
 
+  /** This person's role on the plan now, as opening it would give them (null: they can't open it). */
+  roleOf(userId: string): Promise<Role | null> {
+    return planRoleOf(this.db, this.planId, userId, this.clock.now());
+  }
+
   moneyLevelOf(userId: string) {
     return moneyLevel(this.db, this.planId, userId);
   }
@@ -132,6 +139,24 @@ export class PlanRoomCore {
     }
     return { version: state.seq, plan: state.plan, restoredForReview: state.restoredForReview };
   }
+}
+
+/**
+ * The role someone has on a plan, by the same rules as opening it (app.ts access()): through its
+ * workspace or an unexpired plan invite, the stronger wins; archived plans are read-only. Null when
+ * they can't open it, or are deactivated in the plan's company.
+ */
+export async function planRoleOf(db: Db, planId: string, userId: string, now: number): Promise<Role | null> {
+  const r = await db.first<{ ws_role: Role | null; plan_role: Role | null; state: string }>(
+    `SELECT m.role AS ws_role, pm.role AS plan_role, p.state FROM plans p JOIN workspaces w ON w.id = p.workspace_id
+     LEFT JOIN members m ON m.workspace_id = p.workspace_id AND m.user_id = ?
+     LEFT JOIN plan_members pm ON pm.plan_id = p.id AND pm.user_id = ? AND (pm.expires_at IS NULL OR pm.expires_at > ?)
+     WHERE p.id = ? AND (m.user_id IS NOT NULL OR pm.user_id IS NOT NULL)
+       AND NOT EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = w.org_id AND om.user_id = ? AND om.status != 'active')`,
+    [userId, userId, now, planId, userId],
+  );
+  if (!r) return null;
+  return r.state === "archived" ? "viewer" : strongest<Role>(r.ws_role, r.plan_role);
 }
 
 /** See PlanRoomCore.moneyEpoch. */

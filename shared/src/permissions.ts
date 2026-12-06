@@ -46,6 +46,12 @@ export const PERMISSIONS = [
 ] as const satisfies readonly { key: string; group: PermissionGroup; name: string }[];
 
 export type PermissionKey = (typeof PERMISSIONS)[number]["key"];
+
+/**
+ * Permissions that can be given and taken away but that no screen or route checks yet: the editor
+ * marks them "Not enforced yet" so nobody relies on them. Remove a key here when its check lands.
+ */
+export const NOT_ENFORCED_YET: ReadonlySet<string> = new Set(["finance.time", "data.export", "people.join", "people.guests", "security.settings", "security.connections"]);
 export const PERMISSION_KEYS: readonly PermissionKey[] = PERMISSIONS.map((p) => p.key);
 export const isPermissionKey = (k: unknown): k is PermissionKey => typeof k === "string" && (PERMISSION_KEYS as readonly string[]).includes(k);
 
@@ -89,7 +95,11 @@ export const ROLE_LIMITS: Partial<Record<RoleKey, { department?: true; resendOnl
   helpdesk: { resendOnly: true },
 };
 
-/** Workspace membership a role brings (plans.manageAll and plans.seeAll add to it). */
+/**
+ * Whether a role works in workspaces ("none": it doesn't). Those that do edit their own department's
+ * workspaces; managing them comes from `plans.manageAll` and reading every one from `plans.seeAll`
+ * (server orgs.ts syncAccess), not from these values, which the console shows as the role's reach.
+ */
 export const ROLE_WORKSPACES: Record<RoleKey, "manageAll" | "manageOwn" | "editOwn" | "none"> = {
   owner: "manageAll", super_admin: "manageAll", admin: "manageAll", dept_admin: "manageOwn", member: "editOwn", pmo: "editOwn",
   finance_admin: "none", security_admin: "none", helpdesk: "none", auditor: "none", guest: "none",

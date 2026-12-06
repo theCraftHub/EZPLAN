@@ -270,9 +270,14 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       const cancel = await req("POST", `/api/orgs/${org}/people/bulk`, { action: "cancel", ids: [inviteId] }, OWNER);
       const undo = await req("POST", `/api/orgs/${org}/undo/${cancel.body.undoId}`, {}, DEPT);
       expect(undo.body).toMatchObject({ restored: 0, skipped: [{ id: inviteId, reason: "You can only give access limited to your department." }] });
-      // Changing a plan's owner: a Department admin may only name someone in their department.
-      const outside = await req("POST", `/api/orgs/${org}/plans/${plan}/owner`, { userId: "u-py" }, DEPT);
+      // Changing an orphaned plan's owner: a Department admin may only name someone in their department, never themselves.
+      const orphan = (await req("POST", "/api/plans", { workspaceId: ws, text: "---\nrakuplan: 1\ntitle: Left behind\n---\n## P1: Work\n- [ ] T1: Do (1d)" }, OWNER)).body.id as string;
+      await host.sql!(`INSERT INTO users (id, name, email, created_at) VALUES ('u-gone', 'Gone Person', 'gone@elsewhere.test', 0)`);
+      await host.sql!(`UPDATE plans SET created_by = 'u-gone' WHERE id = ?`, [orphan]);
+      const outside = await req("POST", `/api/orgs/${org}/plans/${orphan}/owner`, { userId: "u-py" }, DEPT);
       expect(outside.status).toBe(400);
+      expect((await req("POST", `/api/orgs/${org}/plans/${orphan}/owner`, { userId: "u-pd" }, DEPT)).status).toBe(403);
+      expect((await req("POST", `/api/orgs/${org}/plans/${plan}/owner`, { userId: "u-pm" }, DEPT)).status).toBe(409); // its maker is still here
       expect((await get(`/api/orgs/${org}/orphans`, DEPT)).status).toBe(200);
     });
 
@@ -299,7 +304,9 @@ export function permissionsContract(hostName: string, factory: HostFactory) {
       expect(dry.body.plans).toEqual([{ id: mine, title: "Mo's own" }]);
       expect(dry.body.tasks).toEqual([]);
       expect(dry.body.leftForAdmin.map((p: { title: string; workspace: string }) => [p.title, p.workspace]).sort()).toEqual([["Yard build", "Yard"], ["Yard tasks", "Yard"]]);
-      const done = await req("POST", `/api/orgs/${org}/offboard/u-pm`, { transferTo: "u-pd" }, DEPT);
+      // Not to themselves (a plan's maker sees its budget; they don't hold finance.budgets).
+      expect((dry.body.recipients as { id: string }[]).map((p) => p.id)).not.toContain("u-pd");
+      const done = await req("POST", `/api/orgs/${org}/offboard/u-pm`, { transferTo: dry.body.recipients[0].id }, DEPT);
       expect(done.status).toBe(200);
       expect((await get(`/api/plans/${yardMade}`, DEPT)).status).toBe(404); // no access given outside the department
       expect((await get(`/api/plans/${yardTask}`, DEPT)).status).toBe(404);

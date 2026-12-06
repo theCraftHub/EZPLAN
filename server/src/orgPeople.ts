@@ -10,7 +10,8 @@ import type { Clock, Db, SqlStatement, User } from "./ports";
 import { INVITE_DAYS } from "./invites";
 import { endAllSessions, randomToken, sha256 } from "./sessions";
 import { notify } from "./notify";
-import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
+import { effectivePermissions, isPermissionKey, type PermissionKey } from "@rakuplan/shared";
+import { departmentBudgetWarning } from "./budgetAccess";
 import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
 import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
 import { hasWages, rateOf, rateWord, storedRate, wagesChanged } from "./wages";
@@ -282,7 +283,11 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (action === "rate" && b?.rate !== null && rate === null) return c.json({ error: "Enter an hourly rate from 0 to 100,000, or clear it." }, 400);
     const now = clock.now();
     const p = await planBulk(db, now, x.org.id, user, x.p, action, ids, value, rate);
-    if (b?.dryRun === true) return c.json({ dryRun: true, changes: p.changes, skipped: p.skipped });
+    if (b?.dryRun === true) {
+      // A department with budget access on some plans: say so before anyone is moved in.
+      const warnings = action === "department" && p.changes.length ? [await departmentBudgetWarning(db, x.org.id, value, "moved into")].filter((w): w is string => !!w) : [];
+      return c.json({ dryRun: true, changes: p.changes, skipped: p.skipped, warnings });
+    }
     if (!p.changes.length) return c.json({ changes: [], skipped: p.skipped, undoId: null, links: [] });
     if (action === "rate") {
       // One statement per person in one batch (999 people stay quick); undo keeps each one's rate before.
@@ -496,7 +501,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     const now = clock.now();
     await db.run(`INSERT INTO workspaces (id, name, work_week, created_at, org_id) VALUES (?, ?, ?, ?, ?)`, [id, name, work, now, x.org.id]);
     // Everyone who reaches every workspace (managers of all, `plans.seeAll`) reaches the new one too.
-    for (const m of await everyonesPermissions(db, x.org.id)) if (ROLE_WORKSPACES[m.role] === "manageAll" || hasPermission(m, "plans.manageAll") || hasPermission(m, "plans.seeAll")) await syncAccess(db, x.org.id, m.userId);
+    for (const m of await everyonesPermissions(db, x.org.id)) if (m.set.has("plans.manageAll") || m.set.has("plans.seeAll")) await syncAccess(db, x.org.id, m.userId);
     await audit(db, now, x.org.id, who(user), "workspace.added", name);
     return c.json({ id, name }, 201);
   });

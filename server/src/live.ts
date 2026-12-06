@@ -17,6 +17,10 @@
  * has its level worked out again, and is ended (ACCESS_CHANGED) when it changed, so it reconnects at
  * its new level. Nothing is sent to it before that. A level worked out just before an epoch move
  * (while connecting) carries the old epoch, so it is checked again on its first message.
+ *
+ * Access is checked the same way: with each epoch move the room also asks whether the person can
+ * still open the plan, and with which role (room.ts planRoleOf, the rules opening it uses). Someone
+ * deactivated, moved out of the workspace or given a new role is ended before anything else is sent.
  */
 import { LIVE_MAX_MESSAGE, messageFor, parseOp, touchesMoney, type Actor, type ClientMessage, type MoneyLevel, type OpEnvelope, type PresencePerson, type ServerMessage } from "@rakuplan/shared";
 import { PlanRoomCore } from "./room";
@@ -44,6 +48,9 @@ export const NO_MONEY_WRITE = "Only people who can see this plan's budget can ch
 
 /** The wages part of a money epoch ("w<seq>|..." from moneyEpochOf); empty for epochs without one. */
 const wageMark = (epoch: string | undefined) => (epoch && /^w\d*\|/.test(epoch) ? epoch.slice(0, epoch.indexOf("|")) : "");
+
+/** What a check found for one person: their role on the plan now (null: they can't open it) and money level. */
+type Seen = { role: LiveRole | null; level: MoneyLevel };
 
 /** Close code telling the app its access changed: it reloads the plan (or shows it's gone). */
 export const ACCESS_CHANGED = 4003;
@@ -91,14 +98,19 @@ export class LiveRoom {
   }
 
   /**
-   * Checks one connection against `epoch`: ends it when its level changed, or when the company's
-   * wages changed and it gets money (it reloads with the new rates and totals); else records the epoch.
+   * Checks one connection against `epoch`: ends it when the person can no longer open the plan (or
+   * their role on it changed: deactivated, moved out of the workspace, a new role), when its money
+   * level changed, or when the company's wages changed and it gets money (it reloads with the new
+   * rates and totals); else records the epoch.
    */
-  private async check(p: Peer, epoch: string, levels: Map<string, MoneyLevel>, ended?: Set<string>): Promise<MoneyLevel> {
+  private async check(p: Peer, epoch: string, levels: Map<string, Seen>, ended?: Set<string>): Promise<MoneyLevel> {
     const id = p.actor.userId;
-    if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
-    const level = levels.get(id)!;
-    if (level !== (p.money ?? "none") || (level !== "none" && wageMark(p.epoch) !== wageMark(epoch))) {
+    if (!levels.has(id)) {
+      const role = await this.core.roleOf(id);
+      levels.set(id, { role, level: role ? await this.core.moneyLevelOf(id) : "none" });
+    }
+    const { role, level } = levels.get(id)!;
+    if (role !== p.role || level !== (p.money ?? "none") || (level !== "none" && wageMark(p.epoch) !== wageMark(epoch))) {
       this.end(p);
       ended?.add(id);
       return "none";
@@ -115,8 +127,8 @@ export class LiveRoom {
    * against and the levels it worked out again, by person. Connections that attach while this runs
    * aren't in it: broadcast() treats any connection not at this epoch as having no money access.
    */
-  private async fresh(): Promise<{ epoch: string; levels: Map<string, MoneyLevel>; ended: Set<string> }> {
-    const levels = new Map<string, MoneyLevel>();
+  private async fresh(): Promise<{ epoch: string; levels: Map<string, Seen>; ended: Set<string> }> {
+    const levels = new Map<string, Seen>();
     const ended = new Set<string>();
     // Nobody here: nothing to check (a connection attaching later isn't at this made-up epoch).
     if (!this.peers().length) return { epoch: "\u0000nobody", levels, ended };
@@ -125,14 +137,18 @@ export class LiveRoom {
     return { epoch, levels, ended };
   }
 
-  /** This connection's level now (the host may hand us a copy of the connection, so ask by person). */
-  private async levelOf(peer: Peer): Promise<MoneyLevel> {
+  /**
+   * This connection's level now, or `ended` when the check just ended it (it gets nothing more). The
+   * host may hand us a copy of the connection, so ask by person.
+   */
+  private async levelOf(peer: Peer): Promise<MoneyLevel | "ended"> {
     const { epoch, levels, ended } = await this.fresh();
-    // Ended just now (this connection, as it was before the check): nothing more with money.
-    if (ended.has(peer.actor.userId) && peer.epoch !== epoch) return "none";
-    if (levels.has(peer.actor.userId)) return levels.get(peer.actor.userId)!;
+    // Ended just now (this connection, as it was before the check).
+    if (ended.has(peer.actor.userId) && peer.epoch !== epoch) return "ended";
     if (peer.epoch === epoch) return peer.money ?? "none";
-    return this.check(peer, epoch, levels); // attached while fresh() ran
+    const was = new Set<string>();
+    const level = await this.check(peer, epoch, levels, was); // attached while fresh() ran
+    return was.size ? "ended" : level;
   }
 
   /**
@@ -197,8 +213,10 @@ export class LiveRoom {
       return Promise.resolve();
     }
     return this.serial(async () => {
+      // Checked again first: a connection whose person can't open the plan any more gets nothing.
+      const level = await this.levelOf(peer);
+      if (level === "ended") return;
       if (msg.t === "hello") {
-        const level = await this.levelOf(peer);
         const since = typeof msg.since === "number" ? msg.since : undefined;
         const c = await this.core.catchUp(since);
         if (!c) return reply({ t: "error", error: "This plan no longer exists." });
@@ -211,7 +229,7 @@ export class LiveRoom {
         if (op?.kind === "approve" ? peer.role === "viewer" : !canEdit(peer.role)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "You can view this plan but not change it." });
         const okId = (v: unknown) => typeof v === "string" && v.length > 0 && v.length <= 64;
         if (!op || !okId(msg.opId) || !okId(msg.clientId)) return reply({ t: "ack", opId, status: "rejected", version: -1, error: "This edit isn't valid." });
-        if (touchesMoney(op) && (await this.levelOf(peer)) === "none") return reply({ t: "ack", opId, status: "rejected", version: -1, error: NO_MONEY_WRITE });
+        if (touchesMoney(op) && level === "none") return reply({ t: "ack", opId, status: "rejected", version: -1, error: NO_MONEY_WRITE });
         // "Done by" comes from the connection's signed-in person, never the message.
         const result = await this.core.apply({ opId: msg.opId, clientId: msg.clientId, op }, peer.actor);
         if (result.status === "missing") return reply({ t: "error", error: "This plan no longer exists." });

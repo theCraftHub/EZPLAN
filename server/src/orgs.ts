@@ -5,7 +5,7 @@
  * action is written to an append-only, hash-chained audit log.
  */
 import type { Hono } from "hono";
-import { BRAND, DEFAULT_WORK_WEEK, wageProblem, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
+import { BRAND, DEFAULT_WORK_WEEK, DEPARTMENT_SCOPED, wageProblem, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
 import type { Clock, Db, HttpFetch, User } from "./ports";
 import { EMAIL_RE, INVITE_DAYS, maskEmail } from "./invites";
 import { randomToken, sha256 } from "./sessions";
@@ -14,6 +14,7 @@ import { hmacHex, serverKey } from "./security";
 import { peopleOf, reclaimable } from "./orgPeople";
 import { assignProblem, consoleCan, consoleOf, everyonesPermissions, hasPermission, opensConsoleFor, permissionsOf, type Perms } from "./permissions";
 import { deptKey, rateOf, storedRate, wagesChanged } from "./wages";
+import { departmentBudgetWarning } from "./budgetAccess";
 
 export const ORG_ROLES = ROLE_KEYS;
 export type OrgRole = RoleKey;
@@ -116,23 +117,26 @@ export async function auditBreak(db: Db, orgId: string): Promise<number | null> 
 // ---------------------------------------------------------------- workspace access follows permissions
 
 /**
- * Keeps someone's workspace membership in line with what they hold: Owners, Super Admins and Admins
- * (and anyone with company-wide `plans.manageAll`) manage every workspace of the org; Department
- * admins manage theirs; Members edit theirs; `plans.seeAll` adds viewer on every other company
- * workspace (never lowering a stronger role). Guests only reach the plans they're invited to.
- * Deactivated people lose all of it, and any plan-only access inside the org.
+ * Keeps someone's workspace membership in line with what they hold: `plans.manageAll` makes them a
+ * manager of every company workspace (a department-limited holder: of their department's), and
+ * `plans.seeAll` a viewer (likewise). Roles that work in workspaces (Owner, Admins, Department
+ * admins, Members, PMO) edit their own department's workspaces. The stronger one wins. Guests only
+ * reach the plans they're invited to. Deactivated people lose all of it, and any plan-only access
+ * inside the org.
  */
 export async function syncAccess(db: Db, orgId: string, userId: string): Promise<void> {
   const p = await permissionsOf(db, orgId, userId);
   const all = (await db.all<{ id: string }>(`SELECT id FROM workspaces WHERE org_id = ?`, [orgId])).map((r) => r.id);
   const mine = p ? p.workspaces.filter((w) => all.includes(w)) : [];
   const want = new Map<string, "manager" | "editor" | "viewer">();
+  const RANK = { viewer: 1, editor: 2, manager: 3 } as const;
+  const give = (ws: readonly string[], role: "manager" | "editor" | "viewer") => { for (const w of ws) if (RANK[role] > (want.has(w) ? RANK[want.get(w)!] : 0)) want.set(w, role); };
   if (p) {
-    const level = ROLE_WORKSPACES[p.role];
-    if (level === "manageAll" || hasPermission(p, "plans.manageAll")) for (const w of all) want.set(w, "manager");
-    else if (level === "manageOwn") for (const w of mine) want.set(w, "manager");
-    else if (level === "editOwn") for (const w of mine) want.set(w, "editor");
-    if (hasPermission(p, "plans.seeAll")) for (const w of all) if (!want.has(w)) want.set(w, "viewer");
+    // Where a permission reaches: everywhere, or only their department's workspaces when limited.
+    const reach = (k: PermissionKey) => (!p.set.has(k) ? [] : p.limitedToDepartment && DEPARTMENT_SCOPED.has(k) ? mine : all);
+    if (ROLE_WORKSPACES[p.role] !== "none") give(mine, "editor");
+    give(reach("plans.seeAll"), "viewer");
+    give(reach("plans.manageAll"), "manager");
   }
   for (const w of all) {
     const role = want.get(w);
@@ -362,7 +366,12 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     const people = Array.isArray(b?.people) ? (b!.people as InviteRequest[]) : [];
     if (!people.length) return c.json({ error: "Add at least one person." }, 400);
     const check = await checkInvites(db, clock.now(), x.org.id, x.p, people);
-    if (b?.dryRun === true) return c.json({ dryRun: true, ...check, willInvite: check.rows.filter((r) => r.ok).length, skipped: check.rows.filter((r) => !r.ok).length });
+    if (b?.dryRun === true) {
+      // Departments with budget access on some plans: say so before anyone joins them.
+      const departments = [...new Map(check.rows.filter((r) => r.ok && r.department).map((r) => [deptKey(r.department!), r.department!])).values()];
+      const warnings = (await Promise.all(departments.map((dep) => departmentBudgetWarning(db, x.org.id, dep, "joining")))).filter((w): w is string => !!w);
+      return c.json({ dryRun: true, ...check, willInvite: check.rows.filter((r) => r.ok).length, skipped: check.rows.filter((r) => !r.ok).length, warnings });
+    }
     const links = [];
     for (const r of check.rows.filter((r) => r.ok)) links.push({ ...(await createInvite(db, d, x.org, user, r, d.email)), role: r.role });
     const extra = check.rows.filter((r) => r.ok && r.added.length).map((r) => ({ email: r.email, added: r.added }));

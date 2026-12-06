@@ -12,6 +12,7 @@ import type { Clock, Db, ServerConfig, User } from "./ports";
 import { notify } from "./notify";
 import { loadRoom } from "./room";
 import { isPlatformAdmin } from "./safety";
+import { workspaceRight, workspaceRightHolders, workspacesWithRight } from "./permissions";
 import type { Role } from "./roles";
 
 const SUPPORT = `${BRAND.name} support`;
@@ -99,7 +100,7 @@ export function registerSupportRoutes(app: Hono<{ Variables: { user: User } }>, 
   async function canSee(t: TicketRow, user: User): Promise<"author" | "staff" | "it" | null> {
     if (t.user_id === user.id) return "author";
     if (t.via === "direct" && staff(user)) return "staff";
-    if (t.via === "it" && t.workspace_id && (await wsRole(t.workspace_id, user.id)) === "manager") return "it";
+    if (t.via === "it" && t.workspace_id && (await workspaceRight(db, t.workspace_id, user.id, "support.inbox"))) return "it";
     return null;
   }
   const ticket = (id: string) => db.first<TicketRow>(`SELECT * FROM support_tickets WHERE id = ?`, [id]);
@@ -141,8 +142,7 @@ export function registerSupportRoutes(app: Hono<{ Variables: { user: User } }>, 
       await db.run(`INSERT INTO safety_holds (id, plan_id, user_id, feature, category, excerpt, status, created_at) VALUES (?, NULL, ?, 'abuse', 'abuse report', ?, 'held', ?)`, [crypto.randomUUID(), user.id, `${subject}\n${body}`.slice(0, 600), now]);
     }
     if (via === "it" && wsId) {
-      const managers = await db.all<{ user_id: string }>(`SELECT user_id FROM members WHERE workspace_id = ? AND role = 'manager'`, [wsId]);
-      for (const m of managers) await notify(db, now, { userId: m.user_id, kind: "support", text: `${user.name} asked for help: ${subject}`, link: `/help/requests/${id}` }, user.id);
+      for (const m of await workspaceRightHolders(db, wsId, "support.inbox")) await notify(db, now, { userId: m, kind: "support", text: `${user.name} asked for help: ${subject}`, link: `/help/requests/${id}` }, user.id);
     }
     return c.json({ id, via }, 201);
   });
@@ -150,11 +150,13 @@ export function registerSupportRoutes(app: Hono<{ Variables: { user: User } }>, 
   app.get("/api/support/tickets", async (c) => {
     const user = c.get("user");
     const mine = await db.all<TicketRow>(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY updated_at DESC LIMIT 100`, [user.id]);
-    const company = await db.all<TicketRow & { name: string }>(
-      `SELECT t.*, u.name FROM support_tickets t JOIN users u ON u.id = t.user_id JOIN members m ON m.workspace_id = t.workspace_id AND m.user_id = ? AND m.role = 'manager'
-       WHERE t.via = 'it' AND t.user_id != ? ORDER BY t.updated_at DESC LIMIT 100`,
-      [user.id, user.id],
-    );
+    // The company inbox: workspaces whose requests this person answers (support.inbox; personal ones they manage).
+    const inbox = await workspacesWithRight(db, user.id, "support.inbox");
+    const company = inbox.length ? await db.all<TicketRow & { name: string }>(
+      `SELECT t.*, u.name FROM support_tickets t JOIN users u ON u.id = t.user_id
+       WHERE t.via = 'it' AND t.user_id != ? AND t.workspace_id IN (SELECT value FROM json_each(?)) ORDER BY t.updated_at DESC LIMIT 100`,
+      [user.id, JSON.stringify(inbox)],
+    ) : [];
     const row = (t: TicketRow & { name?: string }) => ({ id: t.id, topic: t.topic, subject: t.subject, status: t.status, via: t.via, from: t.name ?? null, updatedAt: Number(t.updated_at) });
     return c.json({ mine: mine.map(row), company: company.map(row) });
   });

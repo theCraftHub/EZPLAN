@@ -6,8 +6,8 @@
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, ClipboardCopy, LayoutGrid, Menu, RotateCcw, Search, X } from "lucide-react";
-import { BRAND, ROLE_WORKSPACES } from "@rakuplan/shared";
-import { api, ApiError, type BulkAction, type BulkResult, type Me, type OrgDetail, type OrgPerson, type OrgRole } from "../../lib/api";
+import { BRAND, PERMISSIONS, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
+import { api, ApiError, type BulkAction, type BulkResult, type Me, type OrgDetail, type OrgPerson, type OrgRole, type TransferSide } from "../../lib/api";
 import { plural, shortDate } from "../../lib/format";
 import { Link, useRouter } from "../../lib/router";
 import { Button, Card, Notice, PageTitle, Spinner } from "../../ui/kit";
@@ -285,6 +285,7 @@ function BulkRun({ org, action, ids, value, rate, onDone, onCancel }: { org: Org
               {preview.changes.length > 50 && <li className="text-muted">and {preview.changes.length - 50} more</li>}
             </ul>
           )}
+          {(preview.warnings ?? []).map((w) => <Notice key={w} tone="warn">{w}</Notice>)}
           {preview.skipped.length > 0 && (
             <ul className="m-0 flex list-none flex-col gap-1 p-0 text-sm text-warn" aria-label="Skipped">
               {preview.skipped.slice(0, 50).map((s) => <li key={s.id}><strong>{s.name}</strong>: {s.reason}</li>)}
@@ -423,12 +424,26 @@ function People({ org, people, reclaimable, reload }: { org: OrgDetail; people: 
   );
 }
 
+const permissionName = (k: PermissionKey) => PERMISSIONS.find((x) => x.key === k)?.name ?? k;
+
+/** What one person gains and loses in an ownership transfer. */
+function TransferChanges({ side }: { side: TransferSide }) {
+  if (!side.gains.length && !side.loses.length) return <p className="m-0 text-sm text-ink-2">{side.name}: no other changes.</p>;
+  return (
+    <div className="flex flex-col gap-1 text-sm" aria-label={`Changes for ${side.name}`}>
+      <strong>{side.name}</strong>
+      {side.gains.length > 0 && <p className="m-0 text-good">Gains: {side.gains.map(permissionName).join("; ")}</p>}
+      {side.loses.length > 0 && <p className="m-0 text-warn">Loses: {side.loses.map(permissionName).join("; ")}</p>}
+    </div>
+  );
+}
+
 function PersonPanel({ org, userId, onClose, onChanged, reload }: { org: OrgDetail; userId: string; onClose: () => void; onChanged: (r: BulkResult) => void; reload: () => Promise<void> }) {
   const [d, setD] = useState<Awaited<ReturnType<typeof api.orgPerson>> | null>(null);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [run, setRun] = useState<BulkAction | null>(null);
-  const [transfer, setTransfer] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<{ from: TransferSide; to: TransferSide } | null>(null);
   const loadPerson = () => api.orgPerson(org.id, userId).then(setD).catch((e) => setError(msg(e, "Couldn't load this person.")));
   useEffect(() => { void loadPerson(); }, [org.id, userId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -478,10 +493,12 @@ function PersonPanel({ org, userId, onClose, onChanged, reload }: { org: OrgDeta
             {run && <BulkRun org={org} action={run} ids={[p.id]} onDone={onChanged} onCancel={() => setRun(null)} />}
             {org.can.seats && p.kind === "person" && p.status === "active" && p.role !== "owner" && p.role !== "guest" && (
               transfer === null
-                ? <Button variant="secondary" className="self-start" onClick={() => api.transferOwnership(org.id, p.id, true).then(() => setTransfer(p.name)).catch((e) => setNote(msg(e, "Couldn't check that.")))}>Transfer ownership…</Button>
+                ? <Button variant="secondary" className="self-start" onClick={() => api.transferOwnership(org.id, p.id, true).then(setTransfer).catch((e) => setNote(msg(e, "Couldn't check that.")))}>Transfer ownership…</Button>
                 : (
                   <section aria-label="Transfer ownership" className="flex flex-col gap-2 rounded-2xl bg-surface-2 p-4 ring-1 ring-line">
-                    <p className="m-0 text-[15px]">{transfer} becomes the Owner (seats, billing, the company itself). You become a Super admin. Only the new Owner can undo this.</p>
+                    <p className="m-0 text-[15px]">{transfer.to.name} becomes the Owner (seats, billing, the company itself). You become a Super admin. Each of you keeps the other permissions you hold now. Only the new Owner can undo this.</p>
+                    <TransferChanges side={transfer.to} />
+                    <TransferChanges side={{ ...transfer.from, name: "You" }} />
                     <div className="flex flex-wrap gap-2">
                       <Button variant="danger" onClick={() => api.transferOwnership(org.id, p.id, false).then(() => location.reload()).catch((e) => setNote(msg(e, "Couldn't transfer ownership.")))}>Transfer ownership</Button>
                       <Button variant="ghost" onClick={() => setTransfer(null)}>Cancel</Button>

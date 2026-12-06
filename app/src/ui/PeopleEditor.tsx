@@ -31,6 +31,7 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
   const [rows, setRows] = useState<Row[]>(() => initial.map((p, i) => ({ ...p, key: i })));
   const [checks, setChecks] = useState<OrgInviteCheck[] | null>(null);
   const [seatsLeft, setSeatsLeft] = useState<number | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [parsed, setParsed] = useState<ParsedPeople | null>(null);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -46,6 +47,7 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
       const r = await api.checkPeople(org.id, strip(list));
       setChecks(r.rows);
       setSeatsLeft(r.seatsLeft);
+      setWarnings(r.warnings ?? []);
       setDirty(false);
     } catch (e) { setError(e instanceof ApiError ? e.message : "Couldn't check the list. Try again."); } finally { setBusy(false); }
   };
@@ -70,8 +72,8 @@ export function usePeopleList(org: OrgDetail, initial: OrgInviteRequest[] = []) 
   const edit = (key: number, patch: Partial<Row>) => { setRows(rows.map((r) => (r.key === key ? { ...r, ...patch } : r))); setDirty(true); };
   const remove = (key: number) => { const next = rows.filter((r) => r.key !== key); setRows(next); void check(next); };
   const ready = checks?.filter((c) => c.ok).length ?? 0;
-  const list: PeopleList = { rows, requests: strip(rows), checks, ready, dirty, busy, clear: () => { setRows([]); setChecks(null); setParsed(null); setDirty(false); } };
-  return { list, view: { org, rows, checks, seatsLeft, parsed, dirty, busy, error, ready, read, edit, remove, recheck: () => void check(rows) } };
+  const list: PeopleList = { rows, requests: strip(rows), checks, ready, dirty, busy, clear: () => { setRows([]); setChecks(null); setParsed(null); setDirty(false); setWarnings([]); } };
+  return { list, view: { org, rows, checks, seatsLeft, warnings, parsed, dirty, busy, error, ready, read, edit, remove, recheck: () => void check(rows) } };
 }
 
 /** A wage typed into a row: a readable hourly amount, or the text as typed (a row problem the server names). */
@@ -82,7 +84,7 @@ const wagePatch = (v: string): Partial<OrgInviteRequest> => {
 };
 
 export function PeopleEditor({ view }: { view: ReturnType<typeof usePeopleList>["view"] }) {
-  const { org, rows, checks, seatsLeft, parsed, dirty, busy, error, ready, read, edit, remove, recheck } = view;
+  const { org, rows, checks, seatsLeft, warnings, parsed, dirty, busy, error, ready, read, edit, remove, recheck } = view;
   const wages = !!org.can.wages;
   const [text, setText] = useState("");
   const file = useRef<HTMLInputElement>(null);
@@ -125,6 +127,7 @@ export function PeopleEditor({ view }: { view: ReturnType<typeof usePeopleList>[
               );
             })}
           </ul>
+          {!dirty && warnings.length > 0 && <Notice tone="warn">{warnings.join(" ")}</Notice>}
           {dirty && <Button variant="secondary" className="self-start" onClick={recheck} disabled={busy}>Check again</Button>}
         </div>
       )}

@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
-import { BASELINE_PERMISSIONS, BASELINE_ROLES, DEPARTMENT_SCOPED, effectivePermissions, mayGrant, type PermissionKey } from "@rakuplan/shared";
+import { BASELINE_PERMISSIONS, BASELINE_ROLES, DEPARTMENT_SCOPED, effectivePermissions, mayGrant, NOT_ENFORCED_YET, type PermissionKey } from "@rakuplan/shared";
 import { api, ApiError, type CustomRole, type OrgDetail, type OrgPerson, type OrgRole, type PermissionCatalog, type PermissionChange } from "../../lib/api";
 import { plural } from "../../lib/format";
 import { Button, Card, Notice, Spinner } from "../../ui/kit";
@@ -36,6 +36,9 @@ function lockReason(p: PermissionCatalog["catalog"][number], role: OrgRole, limi
   if (!withinLimit(p.key, limited)) return "You can only give access limited to your department.";
   return null;
 }
+
+/** A small muted tag for permissions nothing checks yet (shared NOT_ENFORCED_YET), so nobody relies on them. */
+const NotYet = ({ k }: { k: PermissionKey }) => (NOT_ENFORCED_YET.has(k) ? <span className="shrink-0 rounded-full px-2 py-0.5 text-xs text-muted ring-1 ring-line">Not enforced yet</span> : null);
 
 const nameOf = (cat: PermissionCatalog, k: PermissionKey) => cat.catalog.find((p) => p.key === k)?.name ?? k;
 const list = (cat: PermissionCatalog, keys: PermissionKey[]) => keys.map((k) => `“${nameOf(cat, k)}”`).join(", ");
@@ -145,6 +148,7 @@ function Editor({ org, cat, person, access, onSaved }: { org: OrgDetail; cat: Pe
               return editable ? (
                 <label key={p.key} className={`${row} cursor-pointer hover:bg-surface-2`}>
                   <span id={`perm-${p.key}`} className={`min-w-0 flex-1 text-[14px] ${on ? "font-semibold" : "text-ink-2"}`}>{p.name}</span>
+                  <NotYet k={p.key} />
                   {chip}
                   <input type="checkbox" role="switch" aria-checked={on} aria-labelledby={`perm-${p.key}`} checked={on} onChange={(e) => toggle(p.key, e.target.checked)} className="h-6 w-6 shrink-0" />
                 </label>
@@ -154,6 +158,7 @@ function Editor({ org, cat, person, access, onSaved }: { org: OrgDetail; cat: Pe
                     <span className={`text-[14px] ${on ? "font-semibold" : "text-ink-2"}`}>{p.name}</span>
                     {lock && p.key !== "own" && <span className="text-xs text-muted">{lock}</span>}
                   </span>
+                  <NotYet k={p.key} />
                   {chip}
                   <span className="sr-only">{on ? "Has it" : "Doesn't have it"}</span>
                 </div>
@@ -295,6 +300,7 @@ function RoleForm({ org, cat, draft, limitedMe, onDone, onCancel }: { org: OrgDe
               <label key={p.key} className="flex min-h-11 items-center gap-3 border-t border-line px-3 py-1.5 first-of-type:border-t-0">
                 <input type="checkbox" className="h-5 w-5 shrink-0" checked={perms.has(p.key)} disabled={!p.grantable || !withinLimit(p.key, limitedMe)} onChange={(e) => { const n = new Set(perms); if (e.target.checked) n.add(p.key); else n.delete(p.key); setPerms(n); edited(); }} />
                 <span className="flex min-w-0 flex-col"><span className={`text-[14px] ${p.grantable && withinLimit(p.key, limitedMe) ? "" : "text-muted"}`}>{p.name}</span>{!p.grantable ? <span className="text-xs text-muted">{notYours(p)}</span> : !withinLimit(p.key, limitedMe) && <span className="text-xs text-muted">You can only give access limited to your department.</span>}</span>
+                <span className="ml-auto"><NotYet k={p.key} /></span>
               </label>
             ))}
           </fieldset>

@@ -111,6 +111,36 @@ export function grantProblem(actor: Perms, before: ReadonlySet<PermissionKey>, a
 }
 const nameOf = (k: PermissionKey) => PERMISSIONS.find((p) => p.key === k)!.name;
 
+/**
+ * Workspace-level company rights (AI credits and spending, the support inbox, safety cases): in a
+ * company workspace, whoever holds `key` there; in a personal workspace, its managers.
+ */
+export async function workspaceRight(db: Db, workspaceId: string, userId: string, key: PermissionKey): Promise<boolean> {
+  const w = await db.first<{ org_id: string | null }>(`SELECT org_id FROM workspaces WHERE id = ?`, [workspaceId]);
+  if (!w) return false;
+  if (w.org_id) return hasPermission(await permissionsOf(db, w.org_id, userId), key, { workspaces: [workspaceId] });
+  return !!(await db.first(`SELECT 1 AS x FROM members WHERE workspace_id = ? AND user_id = ? AND role = 'manager'`, [workspaceId, userId]));
+}
+
+/** Everyone with `workspaceRight` for a workspace (ids). */
+export async function workspaceRightHolders(db: Db, workspaceId: string, key: PermissionKey): Promise<string[]> {
+  const w = await db.first<{ org_id: string | null }>(`SELECT org_id FROM workspaces WHERE id = ?`, [workspaceId]);
+  if (!w) return [];
+  if (w.org_id) return (await everyonesPermissions(db, w.org_id)).filter((p) => hasPermission(p, key, { workspaces: [workspaceId] })).map((p) => p.userId);
+  return (await db.all<{ user_id: string }>(`SELECT user_id FROM members WHERE workspace_id = ? AND role = 'manager'`, [workspaceId])).map((r) => r.user_id);
+}
+
+/** The workspaces where this person has `workspaceRight` (personal ones they manage, company ones where they hold `key`). */
+export async function workspacesWithRight(db: Db, userId: string, key: PermissionKey): Promise<string[]> {
+  const out = (await db.all<{ id: string }>(`SELECT w.id FROM workspaces w JOIN members m ON m.workspace_id = w.id WHERE m.user_id = ? AND m.role = 'manager' AND w.org_id IS NULL`, [userId])).map((r) => r.id);
+  for (const o of await db.all<{ org_id: string }>(`SELECT org_id FROM org_members WHERE user_id = ? AND status = 'active'`, [userId])) {
+    const p = await permissionsOf(db, o.org_id, userId);
+    if (!p?.set.has(key)) continue;
+    for (const w of await db.all<{ id: string }>(`SELECT id FROM workspaces WHERE org_id = ?`, [o.org_id])) if (hasPermission(p, key, { workspaces: [w.id] })) out.push(w.id);
+  }
+  return out;
+}
+
 /** Whether a department-limited holder may put someone in (or name someone from) these workspaces: all must be theirs. */
 export const withinDepartment = (actor: Perms, workspaces: readonly string[]) => !actor.limitedToDepartment || (workspaces.length > 0 && workspaces.every((w) => actor.workspaces.includes(w)));
 
@@ -371,7 +401,9 @@ export function registerPermissionRoutes(app: Hono<{ Variables: { user: User } }
   });
 
   // Ownership moves only by transfer: { userId, dryRun }. The new Owner gets the Owner's defaults; the
-  // old Owner becomes a Super Admin.
+  // old Owner becomes a Super Admin. Each keeps what they held that the new role doesn't bring (as
+  // added) and what they had taken away that it does (as removed); only `own` moves. The preview
+  // lists what each one gains and loses.
   app.post("/api/orgs/:id/transfer", async (c) => {
     const user = c.get("user");
     const x = await consoleOf(db, c.req.param("id"), user.id);
@@ -380,15 +412,26 @@ export function registerPermissionRoutes(app: Hono<{ Variables: { user: User } }
     const b = await c.req.json<{ userId?: unknown; dryRun?: unknown }>().catch(() => null);
     const to = typeof b?.userId === "string" && b.userId !== user.id ? await db.first<{ user_id: string; role: RoleKey; status: string; name: string; email: string }>(`SELECT om.user_id, om.role, om.status, u.name, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.user_id = ?`, [x.org.id, b.userId]) : null;
     if (!to || to.status !== "active" || !usesSeat(to.role)) return c.json({ error: "Choose an active member of the company (not a Guest)." }, 400);
-    const summary = { from: { id: user.id, name: user.name, role: "super_admin" as RoleKey }, to: { id: to.user_id, name: to.name, role: "owner" as RoleKey } };
+    const toPerms = (await permissionsOf(db, x.org.id, to.user_id))!;
+    const moved = (p: Perms, role: RoleKey) => {
+      const base = new Set<PermissionKey>(ROLE_DEFAULTS[role]);
+      const lists = storedLists({ role, custom: null, added: [...p.set].filter((k) => k !== "own" && !base.has(k)), removed: p.removed.filter((k) => base.has(k) && !(role === "owner" && k === "grant.any")) });
+      const diff = permissionDiff(p.set, effectivePermissions({ role, ...lists }));
+      return { lists, gains: diff.added, loses: diff.removed };
+    };
+    const asOwner = moved(toPerms, "owner"), asSuper = moved(x.p, "super_admin");
+    const summary = {
+      from: { id: user.id, name: user.name, role: "super_admin" as RoleKey, gains: asSuper.gains, loses: asSuper.loses },
+      to: { id: to.user_id, name: to.name, role: "owner" as RoleKey, gains: asOwner.gains, loses: asOwner.loses },
+    };
     if (b?.dryRun === true) return c.json({ dryRun: true, ...summary });
     await db.batch([
-      { sql: `UPDATE org_members SET role = 'owner', custom_role = NULL, added = '[]', removed = '[]' WHERE org_id = ? AND user_id = ?`, params: [x.org.id, to.user_id] },
-      { sql: `UPDATE org_members SET role = 'super_admin', custom_role = NULL, added = '[]', removed = '[]' WHERE org_id = ? AND user_id = ?`, params: [x.org.id, user.id] },
+      { sql: `UPDATE org_members SET role = 'owner', custom_role = NULL, added = ?, removed = ? WHERE org_id = ? AND user_id = ?`, params: [JSON.stringify(asOwner.lists.added), JSON.stringify(asOwner.lists.removed), x.org.id, to.user_id] },
+      { sql: `UPDATE org_members SET role = 'super_admin', custom_role = NULL, added = ?, removed = ? WHERE org_id = ? AND user_id = ?`, params: [JSON.stringify(asSuper.lists.added), JSON.stringify(asSuper.lists.removed), x.org.id, user.id] },
     ]);
     await syncAccess(db, x.org.id, to.user_id);
     await syncAccess(db, x.org.id, user.id);
-    await audit(db, clock.now(), x.org.id, who(user), "ownership.transferred", to.email, { from: user.name, to: to.name });
+    await audit(db, clock.now(), x.org.id, who(user), "ownership.transferred", to.email, { from: user.name, to: to.name, fromKeeps: asSuper.lists.added, toKeeps: asOwner.lists.added });
     return c.json(summary);
   });
 }

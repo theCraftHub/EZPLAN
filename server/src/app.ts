@@ -197,6 +197,10 @@ export function createApp(ports: Ports) {
     notFound: { error: "This plan doesn't exist or you don't have access to it." },
     plan: (planId: string, today: string) => planWithSchedule(planId, today),
     limited: async (c: Context) => { await ensureReady(); return limited(c, "shareView", clientIp(c.req.raw)); },
+    downloadProblem: async (planId: string, userId: string) => {
+      const a = await access(planId, userId);
+      return a ? (await downloadRule(a.workspace_id, userId)).problem : null;
+    },
   };
   registerPublicCalendarRoute(app as unknown as Hono, calendarDeps);
 
@@ -254,14 +258,29 @@ export function createApp(ports: Ports) {
        JOIN workspaces w ON w.id = p.workspace_id
        LEFT JOIN members m ON m.workspace_id = p.workspace_id AND m.user_id = ?
        LEFT JOIN plan_members pm ON pm.plan_id = p.id AND pm.user_id = ? AND (pm.expires_at IS NULL OR pm.expires_at > ?)
-       WHERE p.id = ? AND (m.user_id IS NOT NULL OR pm.user_id IS NOT NULL)`,
-      [userId, userId, clock.now(), planId],
+       WHERE p.id = ? AND (m.user_id IS NOT NULL OR pm.user_id IS NOT NULL)
+         AND NOT EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = w.org_id AND om.user_id = ? AND om.status != 'active')`,
+      [userId, userId, clock.now(), planId, userId],
     );
     if (!row) return null;
     const ownRole = strongest<Role>(row.ws_role, row.plan_role)!;
     // An archived plan is read-only for everyone until it's restored.
     const archived = row.state === "archived";
     return { ...row, role: archived ? ("viewer" as Role) : ownRole, ownRole, archived, canShare: !archived && (row.ws_role === "manager" || row.ws_role === "editor") };
+  }
+  /**
+   * Whether this person may download a plan's files (the plan file, its calendar) from this workspace:
+   * on company plans they need `share.download` (people from outside the company don't hold company
+   * permissions and are let through), and under Strict rules `plans.manageAll` too.
+   */
+  async function downloadRule(workspaceId: string, userId: string) {
+    const company = await companyOf(db, workspaceId);
+    if (!company) return { company, problem: null };
+    const mine = await permissionsOf(db, company.orgId, userId);
+    const here = { workspaces: [workspaceId] };
+    if (mine && !hasPermission(mine, "share.download", here)) return { company, problem: "Your role can't download plan files." };
+    if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll", here)) return { company, problem: `${company.name} only lets Owners and Admins download plan files.` };
+    return { company, problem: null };
   }
   // Someone else's plan answers exactly like a missing one, so IDs can't be probed.
   const notFound = { error: "This plan doesn't exist or you don't have access to it." };
@@ -1076,6 +1095,8 @@ export function createApp(ports: Ports) {
     const r = await db.run(`DELETE FROM plan_members WHERE plan_id = ? AND user_id = ?`, [id, target]);
     if (!r.changes) return c.json({ error: "Only people invited to this plan can be removed here." }, 404);
     await db.run(`UPDATE plan_people SET user_id = NULL WHERE plan_id = ? AND user_id = ?`, [id, target]);
+    // Their personal budget grant goes with them: invited back, they don't see the budget again unasked.
+    await db.run(`DELETE FROM budget_grants WHERE plan_id = ? AND kind = 'user' AND value = ?`, [id, target]);
     await recordActivity(db, id, user, { kind: "sharing", summary: `${user.name} removed ${await nameOf(target)} from the plan` }, clock.now());
     await rooms.kick(id, target); // open connections end at once
     return c.json({ ok: true });
@@ -1155,14 +1176,9 @@ export function createApp(ports: Ports) {
     const room = await loadRoom(db, id);
     if (!room) return c.json(notFound, 404);
     // Company plans: Strict rules keep downloads to Owners and Admins; every download is logged.
-    const company = await companyOf(db, a.workspace_id);
-    if (company) {
-      const mine = await permissionsOf(db, company.orgId, user.id);
-      const here = { workspaces: [a.workspace_id] };
-      if (mine && !hasPermission(mine, "share.download", here)) return c.json({ error: "Your role can't download plan files." }, 403);
-      if (company.rules.exports === "admins" && !hasPermission(mine, "plans.manageAll", here)) return c.json({ error: `${company.name} only lets Owners and Admins download plan files.` }, 403);
-      await audit(db, clock.now(), company.orgId, { id: user.id, name: user.name }, "plan.exported", room.plan.title, { planId: id });
-    }
+    const { company, problem } = await downloadRule(a.workspace_id, user.id);
+    if (problem) return c.json({ error: problem }, 403);
+    if (company) await audit(db, clock.now(), company.orgId, { id: user.id, name: user.name }, "plan.exported", room.plan.title, { planId: id });
     const text = exportPlan(planFor(room.plan, await moneyLevel(db, id, user.id, a)), { hoursPerDay: hoursPerDay(parseWorkWeek(a.work_week)) });
     const name = (room.plan.title.replace(/[^\w .-]+/g, "").trim() || "plan").slice(0, 80);
     return c.body(text, 200, {

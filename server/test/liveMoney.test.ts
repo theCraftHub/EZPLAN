@@ -7,7 +7,7 @@ import type { PlanRoomCore } from "../src/room";
 const plan = parsePlan("---\nrakuplan: 1\ntitle: P\n---\n## P1: Work\n- [ ] T1: Buy (1d) cost: 987654").plan as Plan;
 
 function room(level: "none" | "wages", epoch = "e2") {
-  const core = { moneyEpoch: async () => epoch, moneyLevelOf: async () => level, catchUp: async () => ({ version: 1, plan, restoredForReview: [] }) } as unknown as PlanRoomCore;
+  const core = { moneyEpoch: async () => epoch, roleOf: async () => "editor", moneyLevelOf: async () => level, catchUp: async () => ({ version: 1, plan, restoredForReview: [] }) } as unknown as PlanRoomCore;
   const peers: (Peer & { got: ServerMessage[]; closed: number | null })[] = [];
   const add = (money: "none" | "wages", peerEpoch: string) => {
     const p = { actor: { userId: "u1", name: "U" }, role: "editor" as const, money, epoch: peerEpoch, got: [] as ServerMessage[], closed: null as number | null, send(m: string) { this.got.push(JSON.parse(m)); }, close(code: number) { this.closed = code; } };
@@ -57,12 +57,24 @@ describe("live money levels", () => {
     expect(free.closed).toBeNull();
   });
 
+  it("a connection whose person can't open the plan any more (or has a new role) is ended, money or not", async () => {
+    for (const now of [null, "viewer"] as const) {
+      const core = { moneyEpoch: async () => "e2", roleOf: async () => now, moneyLevelOf: async () => "none", catchUp: async () => ({ version: 1, plan, restoredForReview: [] }) } as unknown as PlanRoomCore;
+      const p = { actor: { userId: "u1", name: "U" }, role: "editor" as const, money: "none" as const, epoch: "e1", got: [] as ServerMessage[], closed: null as number | null, send(m: string) { this.got.push(JSON.parse(m)); }, close(code: number) { this.closed = code; } };
+      const live = new LiveRoom(core, () => (p.closed === null ? [p] : []));
+      await live.message(p, JSON.stringify({ t: "hello" }));
+      expect(p.closed).toBe(4003);
+      expect(p.got).toEqual([]);
+    }
+  });
+
   for (const during of ["moneyEpoch", "moneyLevelOf"] as const) {
     it(`a connection that attaches during ${during} never gets the amount: the cost edit arrives without it, or it is ended first`, async () => {
       let attach: (() => void) | null = null;
       const pause = async () => { await new Promise((r) => setTimeout(r, 5)); attach?.(); attach = null; };
       const core = {
         moneyEpoch: async () => { if (during === "moneyEpoch") await pause(); return "e2"; },
+        roleOf: async () => "editor",
         moneyLevelOf: async () => { if (during === "moneyLevelOf") await pause(); return "none"; },
       } as unknown as PlanRoomCore;
       const peers: (Peer & { got: string[]; closed: number | null })[] = [];

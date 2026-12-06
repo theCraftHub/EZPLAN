@@ -71,6 +71,8 @@ export interface CalendarDeps {
   access: (planId: string, userId: string) => Promise<{ title: string; state: string } | null>;
   plan: (planId: string, today: string) => Promise<{ plan: Plan; schedule: LeveledSchedule } | null>;
   limited: (c: Context) => Promise<Response | null>;
+  /** Why this person may not download the plan's files (company download rules), or null. The same check as the plan file export. */
+  downloadProblem: (planId: string, userId: string) => Promise<string | null>;
 }
 
 const uid = (planId: string, taskId: string) => `${planId}-${taskId}@${BRAND.domain}`;
@@ -121,6 +123,8 @@ export function registerCalendarRoutes(app: Hono<{ Variables: { user: User } }>,
     const id = c.req.param("id");
     const a = await d.access(id, user.id);
     if (!a) return c.json(d.notFound, 404);
+    const problem = await d.downloadProblem(id, user.id);
+    if (problem) return c.json({ error: problem }, 403);
     const got = await d.plan(id, clock.today());
     if (!got) return c.json(d.notFound, 404);
     const name = (got.plan.title.replace(/[^\w .-]+/g, "").trim() || "plan").slice(0, 80);

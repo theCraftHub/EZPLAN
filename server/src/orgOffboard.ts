@@ -23,16 +23,25 @@ type PlanRow = { id: string; title: string; workspace_id: string; created_by: st
 /** Whether someone works in workspaces (manages or edits plans there), so can take plans over. */
 const worksInWorkspaces = (p: Perms) => ROLE_WORKSPACES[p.role] !== "none" || hasPermission(p, "plans.manageAll");
 
-/** Who can take work over: active people in the company who work in workspaces (not Guests, Helpdesk or Auditors). */
-/** A department-limited holder may only name people within their department. */
-async function recipients(db: Db, orgId: string, except: string, by?: Perms) {
+/**
+ * Who can take work over: active people in the company who work in workspaces (not Guests, Helpdesk
+ * or Auditors). A department-limited holder may only name people within their department. The
+ * person handing work over (`by`, `byId`) is never one of them unless they hold `finance.budgets`:
+ * a plan's maker always sees its budget, so naming yourself would be a way to gain it.
+ */
+async function recipients(db: Db, orgId: string, except: string, by?: Perms, byId?: string) {
   const ok = new Map((await everyonesPermissions(db, orgId)).filter(worksInWorkspaces).map((p) => [p.userId, p]));
   const rows = await db.all<{ id: string; name: string; email: string }>(
     `SELECT u.id, u.name, u.email FROM org_members om JOIN users u ON u.id = om.user_id WHERE om.org_id = ? AND om.status = 'active' AND om.user_id != ? ORDER BY lower(u.name)`,
     [orgId, except],
   );
-  return rows.filter((r) => ok.has(r.id) && (!by || withinDepartment(by, ok.get(r.id)!.workspaces)));
+  const selfOk = !by || hasPermission(by, "finance.budgets");
+  return rows.filter((r) => ok.has(r.id) && (!by || withinDepartment(by, ok.get(r.id)!.workspaces)) && (selfOk || r.id !== byId));
 }
+
+/** Whether a plan's maker is still an active, non-guest member of the company (so the plan isn't orphaned). */
+const makerActive = async (db: Db, orgId: string, makerId: string) =>
+  !!(await db.first(`SELECT 1 AS x FROM org_members WHERE org_id = ? AND user_id = ? AND status = 'active' AND role != 'guest'`, [orgId, makerId]));
 
 const orgPlans = (db: Db, orgId: string) =>
   db.all<PlanRow>(`SELECT p.id, p.title, p.workspace_id, p.created_by FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE w.org_id = ? AND p.state != 'archived' ORDER BY lower(p.title)`, [orgId]);
@@ -118,7 +127,7 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const invites = planIds.length ? Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM invites WHERE created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ? AND plan_id IN (${planIds.map(() => "?").join(",")})`, [targetId, now, ...planIds]))?.n ?? 0) : 0;
     const orgInvites = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM org_invites WHERE org_id = ? AND created_by = ? AND accepted_by IS NULL AND revoked_at IS NULL AND expires_at > ?`, [x.org.id, targetId, now]))?.n ?? 0);
     const sessions = Number((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?`, [targetId, now]))?.n ?? 0);
-    const people = await recipients(db, x.org.id, targetId, x.p);
+    const people = await recipients(db, x.org.id, targetId, x.p, user.id);
     const b = await c.req.json<{ dryRun?: unknown; transferTo?: unknown; planOwners?: unknown }>().catch(() => null);
     const summary = {
       person: { id: targetId, name: target.name, email: target.email, status: target.status },
@@ -134,6 +143,8 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const to = people.find((p) => p.id === b?.transferTo);
     if ((owned.length || tasks.length) && !to) return c.json({ error: "Choose who takes over their work." }, 400);
     const perPlan = b?.planOwners && typeof b.planOwners === "object" ? (b.planOwners as Record<string, unknown>) : {};
+    // A plan named for someone who can't take it (yourself, without finance.budgets): refused, not quietly moved to `to`.
+    if (owned.some((p) => perPlan[p.id] !== undefined && !people.some((r) => r.id === perPlan[p.id]))) return c.json({ error: "Choose who takes over each plan from the list." }, 400);
     const ownerFor = (planId: string) => people.find((p) => p.id === perPlan[planId]) ?? to!;
 
     // 1. Access ends and every device is signed out; open plans close for them.
@@ -179,8 +190,10 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
 
   // Plans whose maker has left the company or been deactivated.
   app.get("/api/orgs/:id/orphans", async (c) => {
-    const x = await consoleFor(c.req.param("id"), c.get("user"));
+    const user = c.get("user");
+    const x = await consoleFor(c.req.param("id"), user);
     if (!x) return c.json(d.notFound, 404);
+    if (!x.p.set.has("plans.manageAll")) return c.json({ error: "Your role can't recover orphaned plans." }, 403);
     const rows = await db.all<{ id: string; title: string; workspace: string; workspace_id: string; maker: string | null }>(
       `SELECT p.id, p.title, w.name AS workspace, p.workspace_id, u.name AS maker FROM plans p JOIN workspaces w ON w.id = p.workspace_id LEFT JOIN users u ON u.id = p.created_by
        WHERE w.org_id = ? AND p.state != 'archived' AND NOT EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = w.org_id AND om.user_id = p.created_by AND om.status = 'active' AND om.role != 'guest')
@@ -189,7 +202,7 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     );
     // A department-limited holder sees only their department's orphans and people.
     const plans = rows.filter((r) => withinDepartment(x.p, [r.workspace_id])).map(({ workspace_id: _w, ...r }) => r);
-    return c.json({ plans, recipients: (await recipients(db, x.org.id, "", x.p)).map((p) => ({ id: p.id, name: p.name })) });
+    return c.json({ plans, recipients: (await recipients(db, x.org.id, "", x.p, user.id)).map((p) => ({ id: p.id, name: p.name })) });
   });
 
   app.post("/api/orgs/:id/plans/:planId/owner", async (c) => {
@@ -200,8 +213,11 @@ export function registerOffboardRoutes(app: Hono<{ Variables: { user: User } }>,
     const plan = (await orgPlans(db, x.org.id)).find((p) => p.id === c.req.param("planId"));
     if (!plan) return c.json({ error: "That plan isn't in this company." }, 404);
     if (!hasPermission(x.p, "plans.manageAll", { workspaces: [plan.workspace_id] })) return c.json({ error: "Outside your department's workspaces." }, 403);
+    // Only orphaned plans: a plan whose maker is still here isn't anyone else's to hand out (its maker sees its budget).
+    if (await makerActive(db, x.org.id, plan.created_by)) return c.json({ error: "This plan's maker is still in the company. Only orphaned plans get a new owner here." }, 409);
     const b = await c.req.json<{ userId?: unknown }>().catch(() => null);
-    const owner = (await recipients(db, x.org.id, "", x.p)).find((p) => p.id === b?.userId);
+    if (b?.userId === user.id && !hasPermission(x.p, "finance.budgets")) return c.json({ error: "You can't make yourself the owner: the owner sees the plan's budget. Choose someone else." }, 403);
+    const owner = (await recipients(db, x.org.id, "", x.p, user.id)).find((p) => p.id === b?.userId);
     if (!owner) return c.json({ error: "Choose someone in the company." }, 400);
     const now = clock.now();
     await db.run(`UPDATE plans SET created_by = ? WHERE id = ?`, [owner.id, plan.id]);

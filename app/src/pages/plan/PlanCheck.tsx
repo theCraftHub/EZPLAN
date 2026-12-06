@@ -91,15 +91,16 @@ export function PlanCheck({ planId, plan, math, canEdit, edit, onSuppressions }:
       <div className="mt-2 flex flex-col gap-2 border-t border-line pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="m-0 flex items-center gap-1.5 text-base font-bold"><Sparkles aria-hidden size={18} className="text-primary" /> AI check</h3>
-          {ai?.enabled && !ai.held && canEdit && (
+          {ai?.enabled && ai.allowed !== false && !ai.held && canEdit && (
             <Button variant="secondary" onClick={() => void run()} disabled={busy || left <= 0}>{busy ? "Checking…" : r ? "Run again" : "Run AI check"}</Button>
           )}
         </div>
         {ai && !ai.enabled && <p className="m-0 text-sm text-muted">AI checks are off on this server. The free checks above still run.</p>}
+        {ai?.enabled && ai.allowed === false && <p className="m-0 text-sm text-muted">Your company hasn't turned on AI for you. The free checks above still run.</p>}
         {ai?.held && <Notice tone="warn"><span className="flex items-start gap-2"><ShieldAlert aria-hidden size={18} className="mt-0.5 shrink-0" />This plan is waiting for a safety review. AI features, sharing and exports are paused until then; everything else works.</span></Notice>}
         {error && <Notice tone="bad">{error}</Notice>}
-        {ai?.enabled && <span className="text-xs text-muted">{left > 0 ? `${left} of ${ai.usage.checks.limit} AI checks left this month${left <= Math.ceil(ai.usage.checks.limit * 0.2) ? " (running low)" : ""}` : `No AI checks left this month (resets ${ai.usage.resets}).`}</span>}
-        {ai?.enabled && canEdit && <AskForMore workspaceId={ai.workspaceId} offer={left <= Math.ceil(ai.usage.checks.limit * 0.2)} />}
+        {ai?.enabled && ai.allowed !== false && <span className="text-xs text-muted">{left > 0 ? `${left} of ${ai.usage.checks.limit} AI checks left this month${left <= Math.ceil(ai.usage.checks.limit * 0.2) ? " (running low)" : ""}` : `No AI checks left this month (resets ${ai.usage.resets}).`}</span>}
+        {ai?.enabled && ai.allowed !== false && canEdit && <AskForMore workspaceId={ai.workspaceId} offer={left <= Math.ceil(ai.usage.checks.limit * 0.2)} />}
         {ai?.review?.changedSince && <span className="text-xs font-semibold text-warn">The plan changed since this AI check.</span>}
         {r && (
           <>

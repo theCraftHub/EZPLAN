@@ -115,8 +115,11 @@ function Orphans({ org }: { org: OrgDetail }) {
   const [d, setD] = useState<Awaited<ReturnType<typeof api.orphans>> | null>(null);
   const [pick, setPick] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const load = () => api.orphans(org.id).then(setD).catch((e) => setError(msg(e, "Couldn't load.")));
+  // Recovering orphaned plans is for plans.manageAll holders (the server checks again).
+  const may = (org.can.permissions ?? []).includes("plans.manageAll");
+  const load = () => (may ? api.orphans(org.id).then(setD).catch((e) => setError(msg(e, "Couldn't load."))) : Promise.resolve());
   useEffect(() => { void load(); }, [org.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!may) return null;
   return (
     <Card aria-label="Orphaned plans" className="flex flex-col gap-3">
       <h2 className="m-0 text-lg font-bold">Orphaned plans</h2>
@@ -126,12 +129,8 @@ function Orphans({ org }: { org: OrgDetail }) {
       {d?.plans.map((p) => (
         <div key={p.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-surface-2 p-3 ring-1 ring-line">
           <span className="min-w-0 flex-1"><Link to={`/p/${p.id}`} className="font-semibold underline">{p.title}</Link><span className="block text-sm text-ink-2">{p.workspace} · made by {p.maker ?? "someone who left"}</span></span>
-          {org.can.people && (
-            <>
-              <select aria-label={`New owner of ${p.title}`} value={pick[p.id] ?? ""} onChange={(e) => setPick({ ...pick, [p.id]: e.target.value })} className={input}><option value="">Choose</option>{d.recipients.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
-              <Button variant="secondary" disabled={!pick[p.id]} onClick={() => api.setPlanOwner(org.id, p.id, pick[p.id]!).then(load).catch((e) => setError(msg(e, "Couldn't change the owner.")))}>Give it to them</Button>
-            </>
-          )}
+          <select aria-label={`New owner of ${p.title}`} value={pick[p.id] ?? ""} onChange={(e) => setPick({ ...pick, [p.id]: e.target.value })} className={input}><option value="">Choose</option>{d.recipients.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>
+          <Button variant="secondary" disabled={!pick[p.id]} onClick={() => api.setPlanOwner(org.id, p.id, pick[p.id]!).then(load).catch((e) => setError(msg(e, "Couldn't change the owner.")))}>Give it to them</Button>
         </div>
       ))}
       {error && <Notice tone="bad">{error}</Notice>}
