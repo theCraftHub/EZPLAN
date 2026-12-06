@@ -42,6 +42,21 @@ describe("live money levels", () => {
     expect(older.epoch).toBe("e2");
   });
 
+  it("a wage change (the epoch's wage mark) ends connections with money at the same level, not those without", async () => {
+    const { live, add } = room("wages", "w9|5|u-m|0:0");
+    const paid = add("wages", "w7|4|u-m|0:0");
+    await live.message(paid, JSON.stringify({ t: "hello" }));
+    expect(paid.closed).toBe(4003);
+    expect(JSON.stringify(paid.got)).not.toContain("987654");
+    const same = add("wages", "w9|4|u-m|0:0"); // another audit row only: kept
+    await live.message(same, JSON.stringify({ t: "hello" }));
+    expect(same.closed).toBeNull();
+    const none = room("none", "w9|5|u-m|0:0");
+    const free = none.add("none", "w7|4|u-m|0:0");
+    await none.live.message(free, JSON.stringify({ t: "hello" }));
+    expect(free.closed).toBeNull();
+  });
+
   for (const during of ["moneyEpoch", "moneyLevelOf"] as const) {
     it(`a connection that attaches during ${during} never gets the amount: the cost edit arrives without it, or it is ended first`, async () => {
       let attach: (() => void) | null = null;

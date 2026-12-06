@@ -5,7 +5,7 @@
  * action is written to an append-only, hash-chained audit log.
  */
 import type { Hono } from "hono";
-import { BRAND, DEFAULT_WORK_WEEK, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
+import { BRAND, DEFAULT_WORK_WEEK, wageProblem, isPermissionKey, ROLE_DEFAULTS, ROLE_KEYS, ROLE_WORD, ROLE_WORKSPACES, type PermissionKey, type RoleKey } from "@rakuplan/shared";
 import type { Clock, Db, HttpFetch, User } from "./ports";
 import { EMAIL_RE, INVITE_DAYS, maskEmail } from "./invites";
 import { randomToken, sha256 } from "./sessions";
@@ -13,7 +13,7 @@ import { notify } from "./notify";
 import { hmacHex, serverKey } from "./security";
 import { peopleOf, reclaimable } from "./orgPeople";
 import { assignProblem, consoleCan, consoleOf, everyonesPermissions, hasPermission, opensConsoleFor, permissionsOf, type Perms } from "./permissions";
-import { rateOf, storedRate } from "./wages";
+import { deptKey, rateOf, storedRate, wagesChanged } from "./wages";
 
 export const ORG_ROLES = ROLE_KEYS;
 export type OrgRole = RoleKey;
@@ -70,8 +70,6 @@ export async function isInsider(db: Db, orgId: string, email: string): Promise<b
 
 export interface OrgDeps {
   db: Db; clock: Clock; http: HttpFetch; siteOrigin: string; notFound: { error: string };
-  /** After a change to company wages or who has them: company plans reload their people (wages.ts). */
-  refreshPlans?: (orgId: string) => Promise<void>;
 }
 
 /** The company's standard hours a week (its first workspace's work week). */
@@ -156,7 +154,7 @@ export interface InviteCheck { email: string; name: string | null; role: OrgRole
 
 /** Why an uploaded wage can't be used. */
 export const NO_WAGE_ACCESS = "Only people with wage access can set wages.";
-const badWage = (text: string) => `Wage “${text.slice(0, 40)}” isn't an hourly rate from 0 to 100,000.`;
+
 
 /** Checks a batch of invites without changing anything (the dry run), row by row. */
 export async function checkInvites(db: Db, now: number, orgId: string, by: Perms, rows: InviteRequest[]): Promise<{ rows: InviteCheck[]; seatsLeft: number }> {
@@ -177,7 +175,7 @@ export async function checkInvites(db: Db, now: number, orgId: string, by: Perms
     if (wageGiven && !hasPermission(by, "finance.wages")) wageNote = NO_WAGE_ACCESS;
     else if (wageGiven) {
       const rate = typeof r.wageText === "string" && r.wageText.trim() ? null : rateOf(r.hourlyRate);
-      if (rate === null) { fail(badWage(typeof r.wageText === "string" && r.wageText.trim() ? r.wageText.trim() : String(r.hourlyRate))); continue; }
+      if (rate === null) { fail(wageProblem(typeof r.wageText === "string" && r.wageText.trim() ? r.wageText.trim() : String(r.hourlyRate))); continue; }
       row.hourlyRate = rate;
     }
     if (!EMAIL_RE.test(email) || email.length > 254) { fail("Not an email address."); continue; }
@@ -401,10 +399,10 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
         { sql: `UPDATE org_invites SET accepted_by = ?, accepted_at = ? WHERE id = ?`, params: [user.id, now, i.id] },
       ]);
       await syncAccess(db, i.org_id, user.id);
-      // Joining with a rate (their own or their department's) can give company plans' people one.
-      if (storedRate(i.hourly_rate) !== null || (i.department && (await db.first(`SELECT 1 AS x FROM org_departments WHERE org_id = ? AND name_key = ? AND hourly_rate IS NOT NULL`, [i.org_id, i.department.trim().toLowerCase()])))) await d.refreshPlans?.(i.org_id);
       const extra = extraOf(i.role, i.added);
       await audit(db, now, i.org_id, actor(user), "person.joined", user.email, { role: i.role, ...(extra.length ? { added: extra } : {}) });
+      // Joining with a rate (their own or their department's) can give company plans' people one: open plans reload.
+      if (storedRate(i.hourly_rate) !== null || (i.department && (await db.first(`SELECT 1 AS x FROM org_departments WHERE org_id = ? AND name_key = ? AND hourly_rate IS NOT NULL`, [i.org_id, deptKey(i.department)])))) await wagesChanged(db, i.org_id);
       // People who manage the whole company's people hear about it.
       const owners = (await everyonesPermissions(db, i.org_id)).filter((p) => p.set.has("people.edit") && !p.limitedToDepartment && p.userId !== user.id).map((p) => ({ user_id: p.userId }));
       for (const o of owners) await notify(db, now, { userId: o.user_id, kind: "invited", text: `${user.name} joined ${i.org_name}`, link: `/admin/org/${i.org_id}/people` }, user.id);
@@ -463,7 +461,16 @@ export function registerOrgRoutes(app: Hono<{ Variables: { user: User } }>, d: O
     }
     if (b.email !== undefined) next.email = str(b.email, 254) ?? "";
     if (b.people !== undefined) {
-      const people = cleanPeople(b.people, hasPermission(x.p, "finance.wages"));
+      const wages = hasPermission(x.p, "finance.wages");
+      let people = cleanPeople(b.people, wages);
+      // Someone without wages never saw them: the rows they keep keep the wages saved earlier (by email).
+      if (people && !wages) {
+        const earlier = new Map((next.people ?? []).map((r) => [r.email.toLowerCase(), r]));
+        people = people.map((r) => {
+          const was = earlier.get(r.email.toLowerCase());
+          return { ...r, ...(was?.hourlyRate !== undefined ? { hourlyRate: was.hourlyRate } : {}), ...(was?.wageText ? { wageText: was.wageText } : {}) };
+        });
+      }
       if (!people) return c.json({ error: "The people list isn't valid (up to 1,000 people)." }, 400);
       next.people = people;
     }

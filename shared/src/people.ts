@@ -132,18 +132,38 @@ function withRole(row: PersonRow, text: string | undefined): PersonRow {
 }
 
 /**
- * An amount as people write it in a spreadsheet: currency signs and words around it, thousands
- * grouped with commas, dots, spaces or apostrophes, a decimal comma. Null when it isn't one.
+ * An amount as people write it in a spreadsheet: currency signs or codes before it, currency signs
+ * after it, thousands grouped with commas, dots, spaces or apostrophes, a decimal comma, and k
+ * (thousand) or m (million) after the number. Any other letters after it ("52k/yr", "45 per hour",
+ * "52 EUR") make it unreadable: null. `hourly`: one dot group of exactly three digits ("12.345") could
+ * be 12.35 or 12345, so it is "ambiguous" (salaries read it as thousands, like "1.234.567" always).
  */
-export function readAmount(text: string): number | null {
-  let t = text.replace(/[\s\u00a0']/g, "").replace(/^[^\d.,-]+|[^\d.,]+$/g, "");
-  if (!/^\d[\d.,]*$/.test(t)) return null;
+export function readAmount(text: string, o: { hourly?: boolean } = {}): number | null | "ambiguous" {
+  const t0 = text.replace(/[\s\u00a0']/g, "").replace(/^[^\d.,-]+/, "");
+  const m = /^(\d[\d.,]*)([kKmM]?)([^\p{L}\d]*)$/u.exec(t0);
+  if (!m || /[.,]/.test(m[3]!)) return null;
+  let t = m[1]!;
   if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, "");
-  else if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t = t.replace(/\./g, "").replace(",", ".");
-  else if (/^\d+,\d{1,2}$/.test(t)) t = t.replace(",", ".");
+  else if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) {
+    if (o.hourly && /^\d{1,3}\.\d{3}$/.test(t)) return "ambiguous";
+    t = t.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d+,\d{1,2}$/.test(t)) t = t.replace(",", ".");
   if (!/^\d+(\.\d+)?$/.test(t)) return null;
-  const n = Number(t);
+  const n = Number(t) * ({ k: 1_000, m: 1_000_000 }[m[2]!.toLowerCase()] ?? 1);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Why a wage cell (as written) can't be used, for the row's problem: an ambiguous hourly amount
+ * ("12.345": "Write this as 12.35 or 12345."), else that it isn't an hourly rate from 0 to 100,000.
+ */
+export function wageProblem(text: string): string {
+  const t = text.trim().slice(0, 40);
+  if (readAmount(t, { hourly: true }) === "ambiguous") {
+    const n = /\d{1,3}\.\d{3}/.exec(t.replace(/[\s\u00a0']/g, ""))![0];
+    return `Write this as ${Number(n).toFixed(2)} or ${n.replace(".", "")}.`;
+  }
+  return `Wage “${t}” isn't an hourly rate from 0 to 100,000.`;
 }
 
 /** The hourly rate from a wage cell, else from a salary cell (hours a week x 52); `wageText` when unreadable. */
@@ -151,8 +171,8 @@ function withWage(row: PersonRow, wage: string | undefined, salary: string | und
   const w = tidy(wage), s = tidy(salary);
   const text = w || s;
   if (!text) return row;
-  const amount = readAmount(text);
-  const rate = amount === null ? null : w ? Math.round(amount * 100) / 100 : Math.round((amount / (hoursPerWeek * 52)) * 100) / 100;
+  const amount = readAmount(text, { hourly: !!w });
+  const rate = typeof amount !== "number" ? null : w ? Math.round(amount * 100) / 100 : Math.round((amount / (hoursPerWeek * 52)) * 100) / 100;
   return rate !== null && rate >= 0 && rate <= MAX_HOURLY_RATE ? { ...row, hourlyRate: rate } : { ...row, wageText: text.slice(0, 40) };
 }
 

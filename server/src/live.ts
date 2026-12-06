@@ -42,6 +42,9 @@ export interface Peer {
 /** Why a cost edit is refused (live and over HTTP). */
 export const NO_MONEY_WRITE = "Only people who can see this plan's budget can change costs.";
 
+/** The wages part of a money epoch ("w<seq>|..." from moneyEpochOf); empty for epochs without one. */
+const wageMark = (epoch: string | undefined) => (epoch && /^w\d*\|/.test(epoch) ? epoch.slice(0, epoch.indexOf("|")) : "");
+
 /** Close code telling the app its access changed: it reloads the plan (or shows it's gone). */
 export const ACCESS_CHANGED = 4003;
 
@@ -87,12 +90,19 @@ export class LiveRoom {
     }
   }
 
-  /** Checks one connection against `epoch`: ends it when its level changed, else records the epoch. */
-  private async check(p: Peer, epoch: string, levels: Map<string, MoneyLevel>): Promise<MoneyLevel> {
+  /**
+   * Checks one connection against `epoch`: ends it when its level changed, or when the company's
+   * wages changed and it gets money (it reloads with the new rates and totals); else records the epoch.
+   */
+  private async check(p: Peer, epoch: string, levels: Map<string, MoneyLevel>, ended?: Set<string>): Promise<MoneyLevel> {
     const id = p.actor.userId;
     if (!levels.has(id)) levels.set(id, await this.core.moneyLevelOf(id));
     const level = levels.get(id)!;
-    if (level !== (p.money ?? "none")) this.end(p);
+    if (level !== (p.money ?? "none") || (level !== "none" && wageMark(p.epoch) !== wageMark(epoch))) {
+      this.end(p);
+      ended?.add(id);
+      return "none";
+    }
     else {
       p.epoch = epoch;
       p.setEpoch?.(epoch);
@@ -105,18 +115,21 @@ export class LiveRoom {
    * against and the levels it worked out again, by person. Connections that attach while this runs
    * aren't in it: broadcast() treats any connection not at this epoch as having no money access.
    */
-  private async fresh(): Promise<{ epoch: string; levels: Map<string, MoneyLevel> }> {
+  private async fresh(): Promise<{ epoch: string; levels: Map<string, MoneyLevel>; ended: Set<string> }> {
     const levels = new Map<string, MoneyLevel>();
+    const ended = new Set<string>();
     // Nobody here: nothing to check (a connection attaching later isn't at this made-up epoch).
-    if (!this.peers().length) return { epoch: "\u0000nobody", levels };
+    if (!this.peers().length) return { epoch: "\u0000nobody", levels, ended };
     const epoch = await this.core.moneyEpoch();
-    for (const p of this.peers()) if (p.epoch !== epoch) await this.check(p, epoch, levels);
-    return { epoch, levels };
+    for (const p of this.peers()) if (p.epoch !== epoch) await this.check(p, epoch, levels, ended);
+    return { epoch, levels, ended };
   }
 
   /** This connection's level now (the host may hand us a copy of the connection, so ask by person). */
   private async levelOf(peer: Peer): Promise<MoneyLevel> {
-    const { epoch, levels } = await this.fresh();
+    const { epoch, levels, ended } = await this.fresh();
+    // Ended just now (this connection, as it was before the check): nothing more with money.
+    if (ended.has(peer.actor.userId) && peer.epoch !== epoch) return "none";
     if (levels.has(peer.actor.userId)) return levels.get(peer.actor.userId)!;
     if (peer.epoch === epoch) return peer.money ?? "none";
     return this.check(peer, epoch, levels); // attached while fresh() ran

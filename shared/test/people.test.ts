@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parsePeople, roleFromText } from "../src/people";
+import { parsePeople, readAmount, roleFromText, wageProblem } from "../src/people";
 
 describe("parsePeople", () => {
   it("reads plain lines in the common shapes and skips lines without an address", () => {
@@ -96,5 +96,37 @@ describe("parsePeople: wage and salary columns", () => {
     const r = parsePeople(csv);
     expect(r.rows).toHaveLength(1000);
     expect(r.rows.every((row, i) => row.hourlyRate === (i % 90) + 10.25)).toBe(true);
+  });
+});
+
+describe("readAmount: thousands, millions and ambiguous hourly amounts", () => {
+  it("k and m multiply (with or without a space, after currency signs or codes); other letters after the number are unreadable", () => {
+    const salary = (cell: string) => parsePeople(`Email,Salary\nana@northfield.com,"${cell}"`, { hoursPerWeek: 40 }).rows[0]!;
+    expect(salary("52k")).toMatchObject({ hourlyRate: 25 });
+    expect(salary("52 K")).toMatchObject({ hourlyRate: 25 });
+    expect(salary("USD 52k")).toMatchObject({ hourlyRate: 25 });
+    expect(salary("1.2m")).toMatchObject({ hourlyRate: 576.92 });
+    expect(salary("€52.000")).toMatchObject({ hourlyRate: 25 });
+    expect(salary("52,000")).toMatchObject({ hourlyRate: 25 });
+    expect(salary("52.000 €")).toMatchObject({ hourlyRate: 25 });
+    // "/yr" and other words aren't guessed at: the row says what to fix.
+    for (const bad of ["52k/yr", "52 EUR", "abc", "52kk", "45 per hour"]) expect([bad, salary(bad)]).toEqual([bad, { line: 2, email: "ana@northfield.com", wageText: bad }]);
+    expect(parsePeople('Email,Wage\nana@northfield.com,"$1.5k"').rows[0]!.hourlyRate).toBe(1500);
+    expect(readAmount("$1.5k")).toBe(1500);
+    expect(readAmount("52k")).toBe(52_000);
+    expect(readAmount("abc")).toBeNull();
+  });
+
+  it("an hourly 12.345 is ambiguous (a row problem saying how to write it); salaries and several groups read thousands", () => {
+    const wage = (cell: string) => parsePeople(`Email,Wage\nana@northfield.com,"${cell}"`).rows[0]!;
+    expect(wage("12.345")).toEqual({ line: 2, email: "ana@northfield.com", wageText: "12.345" });
+    expect(wageProblem("12.345")).toBe("Write this as 12.35 or 12345.");
+    expect(wageProblem("$ 1.250")).toBe("Write this as 1.25 or 1250.");
+    expect(wageProblem("lots")).toBe("Wage “lots” isn't an hourly rate from 0 to 100,000.");
+    expect(wage("12.34")).toMatchObject({ hourlyRate: 12.34 });
+    expect(wage("12,345")).toMatchObject({ hourlyRate: 12345 });
+    expect(wage("12.345,50")).toMatchObject({ hourlyRate: 12345.5 });
+    expect(readAmount("1.234.567", { hourly: true })).toBe(1_234_567);
+    expect(parsePeople('Email,Salary\nana@northfield.com,"52.000"').rows[0]!.hourlyRate).toBe(25);
   });
 });

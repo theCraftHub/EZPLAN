@@ -58,7 +58,7 @@ import { masterContext, registerMasterRoutes, scheduleOf } from "./masters";
 import { audit, companyOf, isInsider, registerOrgRoutes } from "./orgs";
 import { hasPermission, opensConsoleFor, permissionsOf, registerPermissionRoutes } from "./permissions";
 import { registerOrgPeopleRoutes } from "./orgPeople";
-import { companyPlans, companyRates, registerWageRoutes, withCompanyRates } from "./wages";
+import { companyRates, registerWageRoutes, withCompanyRates, type WageCache } from "./wages";
 import { registerOffboardRoutes } from "./orgOffboard";
 import { registerPlanRequestRoutes, type ImportWorkspace } from "./planRequests";
 import { countEvent, recordError, registerOpsRoutes } from "./opsPage";
@@ -294,12 +294,9 @@ export function createApp(ports: Ports) {
     const settings = mailSettings(config, BRAND.name);
     await sendEmail(db, clock, settings, ports.mail, { to, subject, text, replyTo: settings.from, headers: {} }, null, null);
   };
-  // After a wage change: every company plan's open connections end (one call per plan), so screens
-  // reload with the new rates. The change's audit row has already moved each plan's money epoch.
-  const refreshPlans = async (orgId: string) => { for (const id of await companyPlans(db, orgId)) await rooms.kickAll(id); };
-  registerOrgRoutes(app, { db, clock, http: ports.http, siteOrigin, notFound, email: orgEmail, refreshPlans });
-  registerOrgPeopleRoutes(app, { db, clock, siteOrigin, notFound, email: orgEmail, refreshPlans });
-  registerWageRoutes(app, { db, clock, notFound, refreshPlans });
+  registerOrgRoutes(app, { db, clock, http: ports.http, siteOrigin, notFound, email: orgEmail });
+  registerOrgPeopleRoutes(app, { db, clock, siteOrigin, notFound, email: orgEmail });
+  registerWageRoutes(app, { db, clock, notFound });
   registerOffboardRoutes(app, { db, clock, rooms, notFound });
   registerOpsRoutes(app, { db, clock, config, mailOn: !!ports.mail });
   registerShareRoutes(app, shareDeps);
@@ -402,12 +399,12 @@ export function createApp(ports: Ports) {
    * redacted per reader). Company plans: anyone without a rate on the plan gets the company's
    * (theirs, else their department's; wages.ts).
    */
-  async function loadPeople(planId: string): Promise<Record<string, PersonAvailability>> {
+  async function loadPeople(planId: string, cache?: WageCache): Promise<Record<string, PersonAvailability>> {
     const rows = await db.all<{ name: string; availability: string }>(`SELECT name, availability FROM plan_people WHERE plan_id = ?`, [planId]);
     let people: Record<string, PersonAvailability> = Object.fromEntries(rows.map((r) => [r.name, JSON.parse(r.availability) as PersonAvailability]));
     let room: Awaited<ReturnType<typeof loadRoom>> | undefined;
     const roomOnce = async () => (room === undefined ? (room = await loadRoom(db, planId)) : room);
-    people = await withCompanyRates(db, planId, people, async () => (await roomOnce())?.plan ?? null);
+    people = await withCompanyRates(db, planId, people, async () => (await roomOnce())?.plan ?? null, cache);
     // Busy hours from people's own connected calendars count as taken (step N3).
     if (await db.first(`SELECT 1 AS x FROM calendar_sources LIMIT 1`)) {
       const r = await roomOnce();
@@ -640,10 +637,11 @@ export function createApp(ports: Ports) {
     const today = clock.today();
     const plans = await db.all<{ id: string }>(`SELECT id FROM plans WHERE workspace_id = ? AND state != 'archived' ORDER BY updated_at DESC LIMIT 200`, [wsId]);
     const impact = [];
+    const wages: WageCache = new Map(); // the company's wages read once for all its plans
     for (const p of plans) {
       const room = await loadRoom(db, p.id);
       if (!room) continue;
-      const people = await loadPeople(p.id);
+      const people = await loadPeople(p.id, wages);
       const was = levelPlan(room.plan, { workWeek: before, today, people }).finish;
       const will = levelPlan(room.plan, { workWeek: next, today, people }).finish;
       impact.push({ planId: p.id, title: room.plan.title, before: was, after: will });
@@ -665,13 +663,14 @@ export function createApp(ports: Ports) {
       [user.id, user.id, clock.now()],
     );
     const today = clock.today();
+    const wages: WageCache = new Map(); // each company's wages read once for all its plans
     // Home shows each plan's progress, health, finish and next milestone, computed by the same engine.
     const plans = await Promise.all(
       rows.map(async ({ work_week, shared, kind, master_id, plans: inside, archived_at, created_by, ...p }) => {
         const room = await loadRoom(db, p.id);
         if (!room) return { ...p, summary: null };
         const workWeek = parseWorkWeek(work_week);
-        const schedule = await scheduleOf(db, p.id, room.plan, { workWeek, today, people: await loadPeople(p.id) }, levelPlan);
+        const schedule = await scheduleOf(db, p.id, room.plan, { workWeek, today, people: await loadPeople(p.id, wages) }, levelPlan);
         const progress = progressOf(room.plan, schedule, { workWeek, today });
         const next = room.plan.phases
           .flatMap((ph) => ph.tasks)

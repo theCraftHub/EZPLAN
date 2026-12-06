@@ -13,7 +13,7 @@ import { notify } from "./notify";
 import { effectivePermissions, isPermissionKey, ROLE_WORKSPACES, type PermissionKey } from "@rakuplan/shared";
 import { audit, ORG_ROLE_WORD, ORG_ROLES, orgOf, seatsTaken, syncAccess, usesSeat, type OrgRole } from "./orgs";
 import { actOnProblem, assignProblem, changeProblem, consoleOf, everyonesPermissions, hasPermission, withinDepartment, type Perms } from "./permissions";
-import { hasWages, rateOf, rateWord, storedRate } from "./wages";
+import { hasWages, rateOf, rateWord, storedRate, wagesChanged } from "./wages";
 
 export const UNDO_HOURS = 24;
 export const INACTIVE_DAYS = 60;
@@ -93,8 +93,6 @@ type Snapshot =
 
 export interface BulkDeps {
   db: Db; clock: Clock; siteOrigin: string; email: (to: string, subject: string, text: string) => Promise<void>;
-  /** After a change to company wages or who holds them: company plans reload their people (wages.ts). */
-  refreshPlans?: (orgId: string) => Promise<void>;
 }
 
 /** The permission each bulk action needs (checked for the actor, and per person for department limits). */
@@ -296,7 +294,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
       const n = `${p.changes.length} ${p.changes.length === 1 ? "person" : "people"}`;
       // Never the amount: Auditors read the log.
       await audit(db, now, x.org.id, who(user), "people.rate", n, { summary: `changed the hourly rate for ${n}`, emails: p.changes.map((ch) => ch.email), skipped: p.skipped.length });
-      await d.refreshPlans?.(x.org.id);
+      await wagesChanged(db, x.org.id);
       return c.json({ changes: p.changes, skipped: p.skipped, undoId, undoUntil: now + UNDO_HOURS * 3_600_000, links: [] });
     }
 
@@ -337,8 +335,8 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
       await db.run(`INSERT INTO undo_batches (id, org_id, actor_id, action, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)`, [undoId, x.org.id, user.id, action, JSON.stringify(before), now]);
     }
     await audit(db, now, x.org.id, who(user), `people.${action}`, `${p.changes.length} ${p.changes.length === 1 ? "person" : "people"}`, { value: action === "workspace" ? p.wsNames.get(value ?? "") : value ?? null, emails: p.changes.map((ch) => ch.email), skipped: p.skipped.length });
-    // Departments and who is active decide department rates on company plans.
-    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await d.refreshPlans?.(x.org.id);
+    // Departments and who is active decide department rates on company plans: open plans reload.
+    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await wagesChanged(db, x.org.id);
     return c.json({ changes: p.changes, skipped: p.skipped, undoId, undoUntil: undoId ? now + UNDO_HOURS * 3_600_000 : null, links });
   });
 
@@ -421,7 +419,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     if (!before.length) return c.json({ ok: true, restored: 0, skipped });
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batch.id]);
     await audit(db, now, x.org.id, who(user), "people.undo", `${before.length} ${before.length === 1 ? "person" : "people"}`, { undid: batch.action, ...(skipped.length ? { skipped: skipped.length } : {}) });
-    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await d.refreshPlans?.(x.org.id);
+    if ((action === "department" || action === "deactivate" || action === "reactivate") && (await hasWages(db, x.org.id))) await wagesChanged(db, x.org.id);
     return c.json({ ok: true, restored: before.length, ...(skipped.length ? { skipped } : {}) });
   });
 
@@ -445,7 +443,7 @@ export function registerOrgPeopleRoutes(app: Hono<{ Variables: { user: User } }>
     await db.run(`UPDATE undo_batches SET undone_at = ? WHERE id = ?`, [now, batchId]);
     const n = `${back.length} ${back.length === 1 ? "person" : "people"}`;
     await audit(db, now, orgId, who(user), "people.undo", n, { undid: "rate", summary: `changed the hourly rate back for ${n}`, ...(skipped.length ? { skipped: skipped.length } : {}) });
-    await d.refreshPlans?.(orgId);
+    await wagesChanged(db, orgId);
     return { ok: true, restored: back.length, ...(skipped.length ? { skipped } : {}) };
   }
 

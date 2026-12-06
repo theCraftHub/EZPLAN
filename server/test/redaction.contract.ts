@@ -456,6 +456,23 @@ export function redactionContract(hostName: string, factory: HostFactory) {
         for (const t of routes) expect([t.path, t.text.includes("hourlyRate")]).toEqual([t.path, false]);
       }
       expect((await orgRoutes(ADMIN)).map((t) => t.path)).toEqual(expect.arrayContaining(["org people", "departments", "bulk preview", "invite preview"]));
+      // Live: the welcome and a people message (everyone's availability, Mia's company rate merged in) at their level.
+      const live: [string, LiveClient][] = [];
+      for (const u of [ADMIN, MEM, OWNER]) {
+        const c = await host.live!(`/api/plans/${scan}/live`, { user: u, origin: PUBLIC_URL });
+        if (!isClient(c)) throw new Error(`refused: ${c.status}`);
+        sockets.push(c);
+        c.send({ t: "hello" });
+        await c.next((m) => m.t === "welcome");
+        live.push([u, c]);
+      }
+      expect((await req("PUT", `/api/plans/${scan}/people/Zed`, { hoursPerWeek: 20 }, OWNER)).status).toBe(200);
+      for (const [u, c] of live) {
+        const p = await c.next<Extract<ServerMessage, { t: "people" }>>((m) => m.t === "people");
+        expect([u, "Mia" in p.people]).toEqual([u, true]);
+        if (u === OWNER) expect(p.people.Mia!.rate).toBe(123457);
+        else expectNone([{ path: `live ${u}`, text: JSON.stringify(c.received) }]);
+      }
       for (const u of [ADMIN, MEM]) expect([u, (await req("PUT", `/api/orgs/${org}/departments`, { departments: [{ name: "Field Ops", hourlyRate: 1 }] }, u)).status >= 400]).toEqual([u, true]);
     });
   });

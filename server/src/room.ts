@@ -136,11 +136,13 @@ export class PlanRoomCore {
 
 /** See PlanRoomCore.moneyEpoch. */
 export async function moneyEpochOf(db: Db, planId: string): Promise<string> {
-  const r = await db.first<{ a: number | null; maker: string; g: string | null }>(
+  const r = await db.first<{ a: number | null; maker: string; g: string | null; wv: number | null }>(
     `SELECT (SELECT MAX(l.seq) FROM audit_log l WHERE l.org_id = w.org_id) AS a, p.created_by AS maker,
+            (SELECT o.wages_seq FROM organizations o WHERE o.id = w.org_id) AS wv,
             (SELECT COUNT(*) || ':' || COALESCE(MAX(added_at), 0) FROM budget_grants g WHERE g.plan_id = p.id) AS g
      FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE p.id = ?`,
     [planId],
   );
-  return r ? `${r.a ?? 0}|${r.maker}|${r.g ?? ""}` : "";
+  // The wage mark comes first ("w<seq>|"): live.ts ends money connections when only it moved (wages.ts).
+  return r ? `w${r.wv ?? ""}|${r.a ?? 0}|${r.maker}|${r.g ?? ""}` : "";
 }

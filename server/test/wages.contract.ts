@@ -18,8 +18,9 @@ const FIN = "u-wf|Fay Finance|fay@wage.test"; // Finance admin: wages, every bud
 const ADMIN = "u-wa|Abe Admin|abe@wage.test"; // Admin: no wages
 const SAM = "u-ws|Sam Stone|sam@wage.test"; // Member in Support with their own rate
 const TIA = "u-wt|Tia Tran|tia@wage.test"; // Member in Support without one (department rate)
+const WIL = "u-ww|Wil Wong|wil@wage.test"; // Member in "Field  Ops" (written with two spaces)
 
-const PLAN = "---\nrakuplan: 1\ntitle: Wage yard\ncurrency: USD\nstart: 2027-01-04\n---\n## P1: Work\n- [ ] T1: Dig (1d) @Sam\n- [ ] T2: Fill (1d) @Tia\n- [ ] T3: Rake (1d) @Uma\n- [ ] T4: Sweep (1d) @Vic";
+const PLAN = "---\nrakuplan: 1\ntitle: Wage yard\ncurrency: USD\nstart: 2027-01-04\n---\n## P1: Work\n- [ ] T1: Dig (1d) @Sam\n- [ ] T2: Fill (1d) @Tia\n- [ ] T3: Rake (1d) @Uma\n- [ ] T4: Sweep (1d) @Vic\n- [ ] T5: Mow (1d) @Wil";
 
 const isClient = (c: LiveClient | { status: number }): c is LiveClient => c instanceof LiveClient;
 const hasRateField = (v: unknown): boolean => JSON.stringify(v).includes("hourlyRate");
@@ -49,9 +50,10 @@ export function wagesContract(hostName: string, factory: HostFactory) {
       const sent = await req("POST", `/api/orgs/${org}/invites`, { people: [
         { email: "pat@wage.test", name: "Pat Payroll", role: "admin" }, { email: "fay@wage.test", name: "Fay Finance", role: "finance_admin" }, { email: "abe@wage.test", name: "Abe Admin", role: "admin" },
         { email: "sam@wage.test", name: "Sam Stone", department: "Support" }, { email: "tia@wage.test", name: "Tia Tran", department: "Support" },
+        { email: "wil@wage.test", name: "Wil Wong", department: "Field  Ops" },
       ] }, OWNER);
       expect(sent.status).toBe(201);
-      for (const [i, inv] of (sent.body.invited as { link: string }[]).entries()) await join(inv.link, [PAY, FIN, ADMIN, SAM, TIA][i]!);
+      for (const [i, inv] of (sent.body.invited as { link: string }[]).entries()) await join(inv.link, [PAY, FIN, ADMIN, SAM, TIA, WIL][i]!);
       // Finance permissions come only from people who may grant anything (the Owner here).
       expect((await req("PUT", `/api/orgs/${org}/people/u-wp/permissions`, { added: ["finance.wages", "finance.budgets"] }, OWNER)).status).toBe(200);
       plan = (await req("POST", "/api/plans", { workspaceId: ws, text: PLAN }, OWNER)).body.id;
@@ -119,17 +121,27 @@ export function wagesContract(hostName: string, factory: HostFactory) {
       expect((await people(FIN)).find((p) => p.id === "u-wv")!.hourlyRate).toBeNull();
     });
 
-    it("onboarding keeps wages only for wage holders and never shows them to others", async () => {
-      const saved = await req("PUT", `/api/orgs/${org}/onboarding`, { people: [{ email: "o1@wage.test", hourlyRate: 44 }] }, OWNER);
+    it("onboarding keeps wages only for wage holders and never shows them to others; a later save by someone else keeps them", async () => {
+      const mine = await req("PUT", `/api/orgs/${org}/onboarding`, { people: [{ email: "o1@wage.test", hourlyRate: 44 }, { email: "o2@wage.test", hourlyRate: 45 }] }, PAY);
+      expect(mine.body.onboarding.people).toEqual([{ email: "o1@wage.test", hourlyRate: 44 }, { email: "o2@wage.test", hourlyRate: 45 }]);
+      // The Owner (no wages) edits the list: she never sees the wages, and can't set any, but they stay on the rows she keeps.
+      expect(hasRateField((await get(`/api/orgs/${org}`, OWNER)).body)).toBe(false);
+      const saved = await req("PUT", `/api/orgs/${org}/onboarding`, { people: [{ email: "O1@wage.test", name: "Olu One" }, { email: "o3@wage.test", hourlyRate: 99 }] }, OWNER);
       expect(saved.status).toBe(200);
       expect(hasRateField(saved.body)).toBe(false);
       expect(hasRateField((await get(`/api/orgs/${org}`, OWNER)).body)).toBe(false);
+      expect((await get(`/api/orgs/${org}`, PAY)).body.onboarding.people).toEqual([{ email: "O1@wage.test", name: "Olu One", hourlyRate: 44 }, { email: "o3@wage.test" }]);
     });
 
     it("department rates: set by wage holders, filling only people without their own; a company plan's people get the effective rate; a plan's own rate wins", async () => {
-      const put = await req("PUT", `/api/orgs/${org}/departments`, { departments: [{ name: "support", hourlyRate: 40 }, { name: "Yard", hourlyRate: 22.5 }] }, FIN);
+      const put = await req("PUT", `/api/orgs/${org}/departments`, { departments: [{ name: "support", hourlyRate: 40 }, { name: "Yard", hourlyRate: 22.5 }, { name: " field   OPS ", hourlyRate: 50 }] }, FIN);
       expect(put.status).toBe(200);
-      expect(put.body.departments).toEqual(expect.arrayContaining([{ name: "Support", hourlyRate: 40, people: 2 }, { name: "Yard", hourlyRate: 22.5, people: 0 }]));
+      expect(put.body.departments).toEqual(expect.arrayContaining([{ name: "Support", hourlyRate: 40, people: 2 }, { name: "Yard", hourlyRate: 22.5, people: 0 }, { name: "Field Ops", hourlyRate: 50, people: 1 }]));
+      expect(put.body.departments.filter((d: { name: string }) => /field/i.test(d.name))).toHaveLength(1);
+      // Someone without wages sees only departments with people (not one that only has a rate).
+      const names = ((await get(`/api/orgs/${org}/departments`, ADMIN)).body.departments as { name: string }[]).map((d) => d.name);
+      expect(names).toContain("Field Ops");
+      expect(names).not.toContain("Yard");
       expect((await get(`/api/orgs/${org}/departments`, FIN)).body.departments).toContainEqual({ name: "Support", hourlyRate: 40, people: 2 });
       // Sam has 55 of his own, Tia gets Support's 40, Uma her 31.50 from the invite, Vic none.
       const fin = await planPeople(FIN);
@@ -137,11 +149,12 @@ export function wagesContract(hostName: string, factory: HostFactory) {
       expect(fin.Tia?.rate).toBe(40);
       expect(fin.Uma?.rate).toBe(31.5);
       expect(fin.Vic?.rate).toBeUndefined();
+      expect(fin.Wil?.rate).toBe(50); // "Field  Ops" is Field Ops
       // The Owner sees the budget, not wages: the totals use the rates, the rates never arrive.
       const own = await get(`/api/plans/${plan}`, OWNER);
       expect(own.body.canSeeBudget).toBe(true);
       expect(Object.values(own.body.people as Record<string, { rate?: number }>).some((p) => p.rate !== undefined)).toBe(false);
-      expect(own.body.wageTotals.planned).toBe((55 + 40 + 31.5) * 8);
+      expect(own.body.wageTotals.planned).toBe((55 + 40 + 31.5 + 50) * 8);
       // A rate set on the plan (by someone who edits it and holds wages) wins over the company's.
       expect((await req("PUT", `/api/plans/${plan}/people/Tia`, { hoursPerWeek: 40, rate: 61 }, PAY)).status).toBe(200);
       expect((await planPeople(FIN)).Tia?.rate).toBe(61);
@@ -197,33 +210,43 @@ export function wagesContract(hostName: string, factory: HostFactory) {
       expect((await req("POST", `/api/orgs/${org}/undo/${applied.body.undoId}`, {}, FIN)).body).toEqual({ ok: true, restored: 1 });
     });
 
-    it("wage changes end open plan connections so budgets reload with the new rates", async () => {
-      const c = await host.live!(`/api/plans/${plan}/live`, { user: FIN, origin: PUBLIC_URL });
-      if (!isClient(c)) throw new Error(`refused: ${c.status}`);
-      sockets.push(c);
-      c.send({ t: "hello" });
-      await c.next((m) => m.t === "welcome");
-      const plans = Number((await host.sql!(`SELECT COUNT(*) AS n FROM plans p JOIN workspaces w ON w.id = p.workspace_id WHERE w.org_id = ? AND p.state != 'archived'`, [org]))[0]!.n);
+    it("wage changes call no plan room, however many plans; open connections with money reload on their next message", async () => {
+      // A company with many plans.
+      await host.sql!(`INSERT INTO plans (id, workspace_id, title, state, room, version, created_by, created_at, updated_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) SELECT 'wage-many-' || i, workspace_id, title || ' ' || i, state, room, version, created_by, created_at, updated_at FROM plans, n WHERE plans.id = ?`, [plan]);
+      const open = async (user: string) => {
+        const c = await host.live!(`/api/plans/${plan}/live`, { user, origin: PUBLIC_URL });
+        if (!isClient(c)) throw new Error(`refused: ${c.status}`);
+        sockets.push(c);
+        c.send({ t: "hello" });
+        await c.next((m) => m.t === "welcome");
+        return c;
+      };
+      const fin = await open(FIN), owner = await open(OWNER), admin = await open(ADMIN); // wages, budget, none
       await req("POST", "/api/test/room-calls", {}, FIN);
-      expect((await bulk({ action: "rate", rate: 70, ids: ["u-wt"] }, FIN)).status).toBe(200);
-      expect((await req("POST", "/api/test/room-calls", {}, FIN)).body).toEqual({ kickAll: plans });
-      expect(await c.closedBy).toBe(4003);
-      expect((await planPeople(FIN)).Tia?.rate).toBe(61); // the plan's own rate still wins
-      const d2 = await host.live!(`/api/plans/${plan}/live`, { user: FIN, origin: PUBLIC_URL });
-      if (!isClient(d2)) throw new Error("refused");
-      sockets.push(d2);
-      d2.send({ t: "hello" });
-      await d2.next((m) => m.t === "welcome");
-      await req("POST", "/api/test/room-calls", {}, FIN);
+      expect((await bulk({ action: "rate", rate: 70, ids: ["u-wt", "u-ws"] }, FIN)).status).toBe(200);
       expect((await req("PUT", `/api/orgs/${org}/departments`, { departments: [{ name: "Support", hourlyRate: 41 }] }, FIN)).status).toBe(200);
-      expect((await req("POST", "/api/test/room-calls", {}, FIN)).body).toEqual({ kickAll: plans });
-      expect(await d2.closedBy).toBe(4003);
-    }, 30_000);
+      expect((await req("POST", "/api/test/room-calls", {}, FIN)).body).toEqual({});
+      // The room's next message: connections with money end (and reload); without money they carry on.
+      expect((await req("POST", `/api/plans/${plan}/ops`, { opId: "wage-next", clientId: "t", op: { kind: "setField", taskId: "T1", field: "notes", value: ["Bring spades"] } }, OWNER)).status).toBe(200);
+      expect(await fin.closedBy).toBe(4003);
+      expect(await owner.closedBy).toBe(4003);
+      await admin.next((m) => m.t === "applied");
+      expect(fin.received.some((m) => m.t === "applied")).toBe(false);
+      // Reloading gives the new rates (wages) and totals (budget).
+      expect((await planPeople(FIN)).Sam?.rate).toBe(70);
+      expect((await planPeople(FIN)).Tia?.rate).toBe(61); // the plan's own rate still wins
+      expect((await get(`/api/plans/${plan}`, OWNER)).body.wageTotals.planned).toBe((70 + 61 + 31.5 + 31.5 + 50) * 8); // Vic is linked to Uma's account
+      // An edit that isn't about wages doesn't end anyone's connection.
+      const again = await open(FIN);
+      expect((await req("PUT", `/api/orgs/${org}/people/u-wa/permissions`, { added: ["finance.time"] }, OWNER)).status).toBe(200);
+      expect((await req("POST", `/api/plans/${plan}/ops`, { opId: "wage-next-2", clientId: "t", op: { kind: "setField", taskId: "T1", field: "notes", value: ["Bring rakes"] } }, OWNER)).status).toBe(200);
+      await again.next((m) => m.t === "applied");
+    }, 60_000);
 
     it("the audit log says what changed for how many, never an amount", async () => {
       const items = (await get(`/api/orgs/${org}/audit`, OWNER)).body.items as { action: string; target: string; detail: Record<string, unknown> }[];
       const flat = (v: unknown): unknown[] => (v && typeof v === "object" ? Object.values(v).flatMap(flat) : [v]);
-      const amounts = [27.5, 31.5, 55, 22.5, 40, 41, 70, 33, 10.25, 12, 61];
+      const amounts = [27.5, 31.5, 55, 22.5, 40, 41, 70, 33, 10.25, 12, 61, 50, 44, 45];
       for (const i of items) {
         for (const v of [i.target, ...flat(i.detail)]) {
           const n = typeof v === "number" ? v : typeof v === "string" && /^\d+(\.\d+)?$/.test(v) ? Number(v) : null;
@@ -231,9 +254,10 @@ export function wagesContract(hostName: string, factory: HostFactory) {
         }
       }
       expect((await get(`/api/orgs/${org}/audit?format=csv`, OWNER)).text).not.toMatch(/27\.5|31\.5|22\.5|10\.25/);
-      expect(items.find((i) => i.action === "people.rate")).toMatchObject({ target: "1 person", detail: expect.objectContaining({ summary: "changed the hourly rate for 1 person" }) });
+      expect(items.find((i) => i.action === "people.rate" && i.target === "1 person")).toMatchObject({ detail: expect.objectContaining({ summary: "changed the hourly rate for 1 person" }) });
       expect(items.find((i) => i.action === "people.rate" && i.target === "999 people")!.detail.summary).toBe("changed the hourly rate for 999 people");
       expect(items.find((i) => i.action === "department.rate" && i.target === "Support")!.detail.summary).toBe("set the Support department rate");
+      expect(items.find((i) => i.action === "department.rate" && i.target === "3 departments")!.detail).toMatchObject({ summary: "changed 3 department rates", set: expect.arrayContaining(["Support", "Yard", "Field Ops"]) });
       expect(items.find((i) => i.action === "department.rate" && i.target === "Yard" && i.detail.summary === "cleared the Yard department rate")).toBeTruthy();
       expect(items.find((i) => i.action === "people.invited" && JSON.stringify(i.detail).includes("uma@wage.test"))!.detail).toMatchObject({ wages: 1 });
     });

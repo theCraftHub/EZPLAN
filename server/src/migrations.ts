@@ -303,6 +303,11 @@ export const MIGRATIONS: Migration[] = [
       `CREATE TABLE org_departments (org_id TEXT NOT NULL REFERENCES organizations(id), name_key TEXT NOT NULL, name TEXT NOT NULL, hourly_rate REAL, updated_by TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (org_id, name_key))`,
     ],
   },
+  {
+    id: 29,
+    name: "company wages: the audit position of the last wage change, part of company plans' money epoch",
+    statements: [`ALTER TABLE organizations ADD COLUMN wages_seq INTEGER NOT NULL DEFAULT 0`],
+  },
 ];
 
 /** Applies any migrations not yet applied. Safe to call on every start-up. */
