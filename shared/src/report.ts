@@ -1,13 +1,26 @@
 /**
- * Status reports: facts first (computed from the plan, works with AI off), wording second.
+ * Status updates: facts first (computed from the plan, works with AI off), wording second.
  * AI may only reword these facts; `onlyKnownNumbers` checks it added no numbers of its own.
+ *
+ * The update is read by everyone on the project, including people who never open the plan, so
+ * the plain version is written in sentences: a one-line headline, a Summary that names the main
+ * thing to watch, then Completed so far, Next steps and Also worth knowing (and Budget, only for
+ * people who can see the budget).
  */
 import { Calendar, toDay } from "./calendar";
 import type { Progress, Schedule } from "./schedule";
-import { allTasks, type Plan } from "./schema";
+import { allTasks, awaitingApproval, countsAsDone, type Plan } from "./schema";
 import { budgetOf, money, type TimeEntry } from "./budget";
 
 export type Rag = "green" | "amber" | "red";
+
+/** The one thing the Summary points at, most urgent first: overdue work, a slip, a late pace, an approval. */
+export type Watch =
+  | { kind: "overdue"; title: string; owner: string | null; count: number }
+  | { kind: "slipped"; title: string; days: number }
+  | { kind: "pace"; forecastFinish: string }
+  | { kind: "approval"; title: string; approver: string }
+  | { kind: "none" };
 
 export interface StatusFacts {
   planTitle: string;
@@ -26,11 +39,22 @@ export interface StatusFacts {
   comingUp: { title: string; owner: string | null; start: string }[];
   overdue: { title: string; owner: string | null }[];
   milestones: { title: string; date: string; done: boolean }[];
+  /** Everything finished (and approved where needed) since the start, newest first. */
+  completed: { title: string; by: string | null; date: string | null }[];
+  /** Phases with every task finished or skipped. */
+  phasesDone: string[];
+  /** Work under way now, with its scheduled end. */
+  inProgress: { title: string; owner: string | null; end: string }[];
+  /** Done tasks waiting for their approver. */
+  waitingApproval: { title: string; approver: string }[];
+  watch: Watch;
   /** Money (step N4), when the plan has any costs or rates. */
   budget?: { currency: string | null; planned: number; actual: number; forecast: number; overBy: number };
 }
 
-const short = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+/** "Mar 14", or "Mar 14, 2028" when the year isn't the current one. */
+const short = (iso: string, today?: string) =>
+  new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", ...(today && iso.slice(0, 4) !== today.slice(0, 4) ? { year: "numeric" } : {}), timeZone: "UTC" });
 
 export function statusFacts(plan: Plan, schedule: Schedule, progress: Progress, opts: { today: string; since?: string; rates?: Record<string, number>; time?: TimeEntry[] }): StatusFacts {
   const today = opts.today;
@@ -40,6 +64,26 @@ export function statusFacts(plan: Plan, schedule: Schedule, progress: Progress, 
   const open = tasks.filter((t) => t.status !== "done" && t.status !== "skipped");
   const b = budgetOf(plan, { rates: opts.rates, time: opts.time });
   const rag: Rag = progress.suggestedHealth === "Off track" ? "red" : progress.suggestedHealth === "At risk" ? "amber" : "green";
+  const at = (id: string) => schedule.tasks.get(id);
+  const slipped = open
+    .filter((t) => t.planned && at(t.id) && at(t.id)!.end > t.planned.end)
+    .map((t) => ({ title: t.title, days: cal.workdaysBetween(t.planned!.end, at(t.id)!.end) }))
+    .filter((s) => s.days > 0);
+  const overdue = open.filter((t) => at(t.id)?.overdue).map((t) => ({ title: t.title, owner: t.owner ?? null }));
+  const waitingApproval = tasks.filter(awaitingApproval).map((t) => ({ title: t.title, approver: t.approver! }));
+  const complete = progress.suggestedHealth === "Complete";
+  const worstSlip = [...slipped].sort((a, b) => b.days - a.days)[0];
+  const watch: Watch = complete
+    ? { kind: "none" }
+    : overdue.length
+      ? { kind: "overdue", title: overdue[0]!.title, owner: overdue[0]!.owner, count: overdue.length }
+      : worstSlip
+        ? { kind: "slipped", title: worstSlip.title, days: worstSlip.days }
+        : progress.forecastFinish && progress.forecastFinish > schedule.finish
+          ? { kind: "pace", forecastFinish: progress.forecastFinish }
+          : waitingApproval.length
+            ? { kind: "approval", ...waitingApproval[0]! }
+            : { kind: "none" };
   return {
     planTitle: plan.title,
     today,
@@ -53,17 +97,26 @@ export function statusFacts(plan: Plan, schedule: Schedule, progress: Progress, 
     forecastFinish: progress.forecastFinish,
     baselineVarianceDays: progress.baselineVarianceDays,
     doneSince: tasks.filter((t) => t.status === "done" && t.done && t.done.date >= since).map((t) => ({ title: t.title, by: t.done!.by ?? null, date: t.done!.date })),
-    slipped: open
-      .filter((t) => t.planned && schedule.tasks.get(t.id) && schedule.tasks.get(t.id)!.end > t.planned.end)
-      .map((t) => ({ title: t.title, days: cal.workdaysBetween(t.planned!.end, schedule.tasks.get(t.id)!.end) }))
-      .filter((s) => s.days > 0),
+    slipped,
     comingUp: open
-      .filter((t) => !t.milestone && schedule.tasks.get(t.id) && toDay(schedule.tasks.get(t.id)!.start) - toDay(today) <= 14 && schedule.tasks.get(t.id)!.start >= today)
-      .sort((a, b) => schedule.tasks.get(a.id)!.start.localeCompare(schedule.tasks.get(b.id)!.start))
+      // Not started yet and due to start within two weeks; one whose start has passed (but isn't overdue) starts today.
+      .filter((t) => t.status === "todo" && !t.milestone && at(t.id) && !at(t.id)!.overdue && toDay(at(t.id)!.start) - toDay(today) <= 14)
+      .sort((a, b) => at(a.id)!.start.localeCompare(at(b.id)!.start))
       .slice(0, 8)
-      .map((t) => ({ title: t.title, owner: t.owner ?? null, start: schedule.tasks.get(t.id)!.start })),
-    overdue: open.filter((t) => schedule.tasks.get(t.id)?.overdue).map((t) => ({ title: t.title, owner: t.owner ?? null })),
-    milestones: tasks.filter((t) => t.milestone).map((t) => ({ title: t.title, date: schedule.tasks.get(t.id)?.end ?? schedule.finish, done: t.status === "done" })),
+      .map((t) => ({ title: t.title, owner: t.owner ?? null, start: at(t.id)!.start > today ? at(t.id)!.start : today })),
+    overdue,
+    milestones: tasks.filter((t) => t.milestone).map((t) => ({ title: t.title, date: at(t.id)?.end ?? schedule.finish, done: t.status === "done" })),
+    completed: tasks
+      .filter((t) => !t.milestone && countsAsDone(t))
+      .map((t) => ({ title: t.title, by: t.done?.by ?? null, date: t.done?.date ?? null }))
+      .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "")),
+    phasesDone: plan.phases.filter((ph) => ph.tasks.length && ph.tasks.every((t) => countsAsDone(t) || t.status === "skipped")).map((ph) => ph.title),
+    inProgress: open
+      .filter((t) => t.status === "progress" && at(t.id))
+      .sort((a, b) => at(a.id)!.end.localeCompare(at(b.id)!.end))
+      .map((t) => ({ title: t.title, owner: t.owner ?? null, end: at(t.id)!.end })),
+    waitingApproval,
+    watch,
     ...(b.hasMoney ? { budget: { currency: b.currency, planned: b.planned, actual: b.actual, forecast: b.forecast, overBy: b.overBy } } : {}),
   };
 }
@@ -73,21 +126,108 @@ export interface ReportText {
   sections: { title: string; text: string }[];
 }
 
-/** The report written from facts alone (always available; also what the AI rewords). */
+/** How many names a sentence lists before it says "and N more". */
+const LIST_MAX = 6;
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** "A", "A and B", "A, B and C", or "A, B, C and 4 more". */
+export function joinAnd(items: string[], max = LIST_MAX): string {
+  const shown = items.length > max ? [...items.slice(0, max), `${items.length - max} more`] : items;
+  return shown.length <= 1 ? (shown[0] ?? "") : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+}
+/** Groups items by a person (in first-seen order); items with nobody come last under null. */
+function byPerson<T>(items: T[], who: (x: T) => string | null): [string | null, T[]][] {
+  const groups = new Map<string | null, T[]>();
+  for (const x of items) groups.set(who(x), [...(groups.get(who(x)) ?? []), x]);
+  return [...groups].sort(([a], [b]) => Number(a === null) - Number(b === null));
+}
+const sentence = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
+const q = (title: string) => `"${title}"`;
+
+function summaryOf(f: StatusFacts, d: (iso: string) => string): string {
+  if (f.health === "Complete") return `All the work is done: ${plural(f.countedTasks, "task")} finished.`;
+  const late = f.forecastFinish && f.forecastFinish > f.finish ? f.forecastFinish : null;
+  const state =
+    f.rag === "green" ? `The project is on schedule to finish ${d(f.finish)}.`
+    : f.rag === "amber" ? `The project is at risk of slipping, but is still planned to finish ${d(f.finish)}.`
+    : late ? `The project is off track: at the current pace it would finish ${d(late)}, not ${d(f.finish)}.`
+    : `The project is off track: the finish has moved to ${d(f.finish)}.`;
+  const recent = f.completed.filter((c) => c.date && c.date >= f.since).length;
+  const done = f.doneCount === 0
+    ? "Nothing is finished yet."
+    : `${f.doneCount} of ${plural(f.countedTasks, "task")} ${f.doneCount === 1 ? "is" : "are"} done${recent ? `, ${recent} of them since ${d(f.since)}` : ""}.`;
+  const w = f.watch;
+  const watch =
+    w.kind === "overdue" ? (w.count === 1 ? `The main thing to watch is ${q(w.title)}, which is overdue${w.owner ? ` (${w.owner})` : ""}.` : `The main thing to watch is ${plural(w.count, "overdue task")}, starting with ${q(w.title)}${w.owner ? ` (${w.owner})` : ""}.`)
+    : w.kind === "slipped" ? `The main thing to watch is ${q(w.title)}, which has slipped ${plural(w.days, "working day")} against the plan.`
+    : w.kind === "pace" ? (f.rag === "red" ? "The main thing to watch is the pace of work." : `The main thing to watch is the pace: at the current rate the work would finish ${d(w.forecastFinish)}.`)
+    : w.kind === "approval" ? `The main thing to watch is ${q(w.title)}, which is done but waiting for ${w.approver} to approve it.`
+    : "Nothing needs special attention right now.";
+  return [state, done, watch].join(" ");
+}
+
+function completedOf(f: StatusFacts, d: (iso: string) => string): string {
+  if (!f.completed.length) return "Nothing is finished yet.";
+  const recent = f.completed.filter((c) => c.date && c.date >= f.since);
+  const earlier = f.completed.filter((c) => !(c.date && c.date >= f.since));
+  const lines: string[] = [];
+  if (recent.length) {
+    const who = byPerson(recent, (c) => c.by).map(([by, xs]) => (by ? `${by} finished ${joinAnd(xs.map((x) => x.title))}.` : `${sentence(joinAnd(xs.map((x) => x.title)))} ${xs.length === 1 ? "was" : "were"} also finished.`));
+    lines.push(`Since ${d(f.since)}: ${who.join(" ")}`);
+  }
+  if (earlier.length) lines.push(`${recent.length ? "Before that" : "Since the start"}: ${joinAnd(earlier.map((c) => c.title))}.`);
+  if (f.phasesDone.length) lines.push(`${f.phasesDone.length === 1 ? "Phase" : "Phases"} finished: ${joinAnd(f.phasesDone)}.`);
+  lines.push(`${f.doneCount} of ${plural(f.countedTasks, "task")} done in all.`);
+  return lines.join(" ");
+}
+
+function nextStepsOf(f: StatusFacts, d: (iso: string) => string): string {
+  if (f.health === "Complete") return "Nothing left to do.";
+  const lines: string[] = [];
+  for (const [owner, xs] of byPerson(f.inProgress, (t) => t.owner)) {
+    const items = joinAnd(xs.map((x) => `${x.title} (${x.end < f.today ? "overdue" : `until ${d(x.end)}`})`));
+    lines.push(owner ? `${owner} is working on ${items}.` : `Under way with nobody assigned: ${items}.`);
+  }
+  for (const [owner, xs] of byPerson(f.comingUp, (t) => t.owner)) {
+    const when = (x: { start: string }) => (x.start <= f.today ? "today" : `on ${d(x.start)}`);
+    lines.push(owner
+      ? `${owner} starts ${joinAnd(xs.map((x) => `${x.title} ${when(x)}`))}.`
+      : `Ready to start with nobody assigned yet: ${joinAnd(xs.map((x) => `${x.title} (${x.start <= f.today ? "today" : d(x.start)})`))}.`);
+  }
+  if (f.waitingApproval.length) lines.push(`Waiting on: ${joinAnd(byPerson(f.waitingApproval, (a) => a.approver).map(([who, xs]) => `${who} to approve ${joinAnd(xs.map((x) => x.title))}`))}.`);
+  return lines.length ? lines.join(" ") : "Nothing is under way or due to start in the next two weeks.";
+}
+
+function alsoOf(f: StatusFacts, d: (iso: string) => string): string {
+  const lines: string[] = [];
+  if (f.overdue.length) lines.push(`${f.overdue.length === 1 ? "One task is" : `${f.overdue.length} tasks are`} overdue: ${joinAnd(f.overdue.map((o) => `${o.title}${o.owner ? ` (${o.owner})` : ""}`))}.`);
+  if (f.slipped.length) lines.push(`Running late against the baseline: ${joinAnd(f.slipped.map((s) => `${s.title} (${plural(s.days, "working day")})`))}.`);
+  if (f.forecastFinish && f.forecastFinish > f.finish) lines.push(`At the current pace the work would finish ${d(f.forecastFinish)} instead of ${d(f.finish)}.`);
+  if (f.baselineVarianceDays) lines.push(`The finish is ${plural(Math.abs(f.baselineVarianceDays), "working day")} ${f.baselineVarianceDays > 0 ? "later than" : "earlier than"} the baseline.`);
+  const next = f.milestones.filter((m) => !m.done).sort((a, b) => a.date.localeCompare(b.date))[0];
+  if (next) lines.push(`Next milestone: ${next.title}, ${d(next.date)}.`);
+  return lines.length ? lines.join(" ") : "Nothing else to flag.";
+}
+
+/** The update written from facts alone (always available; also what the AI rewords). */
 export function templateReport(f: StatusFacts): ReportText {
-  const list = (xs: string[]) => (xs.length ? xs.join("; ") + "." : "Nothing.");
-  const late = f.forecastFinish && f.forecastFinish > f.finish ? ` At the current pace it would finish ${short(f.forecastFinish)}.` : "";
+  const d = (iso: string) => short(iso, f.today);
+  const complete = f.health === "Complete";
   return {
-    headline: `${f.planTitle}: ${f.health.toLowerCase()}, ${f.percent}% done, finishing ${short(f.finish)}.`,
+    headline: `${f.planTitle}: ${f.health.toLowerCase()}, ${f.percent}% done, ${complete ? "finished" : "finishing"} ${d(f.finish)}.`,
     sections: [
-      { title: "Done since " + short(f.since), text: list(f.doneSince.map((d) => `${d.title}${d.by ? ` (${d.by})` : ""}`)) },
-      { title: "Behind schedule", text: list([...f.slipped.map((s) => `${s.title} (${s.days} day${s.days === 1 ? "" : "s"} late)`), ...f.overdue.map((o) => `${o.title} is overdue${o.owner ? ` (${o.owner})` : ""}`)]) },
-      { title: "Coming up", text: list(f.comingUp.map((c) => `${c.title} starts ${short(c.start)}${c.owner ? ` (${c.owner})` : ""}`)) },
-      { title: "Milestones", text: list(f.milestones.filter((m) => !m.done).map((m) => `${m.title} on ${short(m.date)}`)) },
+      { title: "Summary", text: summaryOf(f, d) },
+      { title: "Completed so far", text: completedOf(f, d) },
+      { title: "Next steps", text: nextStepsOf(f, d) },
+      { title: "Also worth knowing", text: alsoOf(f, d) },
+      // Kept as its own section: the server adds it after any AI wording, which never sees money.
       ...(f.budget ? [{ title: "Budget", text: `${money(f.budget.actual, f.budget.currency, "en-US")} spent of ${money(f.budget.planned, f.budget.currency, "en-US")} planned; forecast ${money(f.budget.forecast, f.budget.currency, "en-US")}.${f.budget.overBy > 0 ? ` Heading ${money(f.budget.overBy, f.budget.currency, "en-US")} over budget.` : ""}` }] : []),
-      { title: "Forecast", text: `${f.doneCount} of ${f.countedTasks} tasks done. Planned finish ${short(f.finish)}.${late}${f.baselineVarianceDays ? ` ${Math.abs(f.baselineVarianceDays)} working days ${f.baselineVarianceDays > 0 ? "behind" : "ahead of"} the baseline.` : ""}` },
     ],
   };
+}
+
+/** The update as plain text, ready to paste into an email or chat. */
+export function reportAsText(r: ReportText): string {
+  return [r.headline, "", ...r.sections.flatMap((s) => [s.title, s.text, ""])].join("\n").trim();
 }
 
 const numbersIn = (s: string) => new Set((s.match(/\d+(?:[.,]\d+)?/g) ?? []).map((n) => n.replace(",", ".")));
