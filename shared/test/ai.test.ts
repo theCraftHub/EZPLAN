@@ -37,7 +37,7 @@ describe("status report facts", () => {
     expect(["green", "amber", "red"]).toContain(facts.rag);
     const t = templateReport(facts);
     expect(t.headline).toMatch(/^Spring Charity Gala: /);
-    expect(t.sections.map((x) => x.title)).toEqual(["Done since Dec 1", "Behind schedule", "Coming up", "Milestones", "Forecast"]);
+    expect(t.sections.map((x) => x.title)).toEqual(["Summary", "Completed so far", "Next steps", "Also worth knowing"]);
   });
   it("accepts rewording that keeps the numbers, refuses invented ones", () => {
     const t = templateReport(facts);

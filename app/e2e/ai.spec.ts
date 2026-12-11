@@ -68,7 +68,8 @@ test("status report: plain from the facts, or worded by AI, then edited and copi
   const report = page.getByRole("region", { name: "Status report" });
   await report.getByRole("button", { name: "Write the report" }).click();
   await expect(report.getByText("Written from the plan's facts")).toBeVisible();
-  await expect(report.getByLabel(/^Done since/)).toHaveValue(/Measure the kitchen \(Jordan\)/);
+  await expect(report.getByLabel("Summary")).toHaveValue(/The main thing to watch is|Nothing needs special attention/);
+  await expect(report.getByLabel("Completed so far")).toHaveValue(/Jordan finished Measure the kitchen/);
   await report.getByRole("checkbox", { name: /Word it with AI/ }).check();
   await report.getByRole("button", { name: "Write again" }).click();
   await expect(report.getByText("Worded by AI from the plan's facts")).toBeVisible();
